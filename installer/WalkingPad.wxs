@@ -9,6 +9,8 @@
     <Icon Id="WalkingPadIcon" SourceFile="$(var.AssetsDir)\walkingpad.ico" />
     <Property Id="ARPPRODUCTICON" Value="WalkingPadIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <CustomAction Id="LaunchInstalledWalkingPad" FileRef="WalkingPadExe" ExeCommand=""
+                  Return="asyncNoWait" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="LocalPrograms" Name="Programs">
@@ -64,7 +66,9 @@
                Condition="NOT Installed OR PATCH" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg"
                Condition="Installed AND NOT PATCH" />
-      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="1" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchInstalledWalkingPad"
+               Condition="NOT Installed AND $Application = 3" Order="2" />
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
