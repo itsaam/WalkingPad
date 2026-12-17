@@ -6,19 +6,22 @@ internal sealed partial class Dashboard
 {
     private static readonly Color FieldBackground = Color.FromArgb(32, 32, 32);
     private readonly TextBox weightPreference = SettingsField("weightPreference", "Poids pour les calories, en kilogrammes");
-    private readonly TextBox speedPreference = SettingsField("speedPreference", "Plafond personnel, en kilomètres par heure");
+    private readonly TextBox speedPreference = SettingsField("speedPreference", "Plafond personnel");
     private string? settingsRange;
     private string? settingsError;
 
     internal bool SettingsOpen => settingsRange is not null;
+    internal SpeedUnit SettingsUnit;
     internal string WeightInput => weightPreference.Text;
     internal string SpeedInput => speedPreference.Text;
     internal event Action? SaveSettings;
 
-    internal void BeginPadSettings(string weight, string limit, string range)
+    internal void BeginPadSettings(string weight, string limit, string range, SpeedUnit unit = SpeedUnit.KilometresPerHour)
     {
         weightPreference.Text = weight;
         speedPreference.Text = limit;
+        SettingsUnit = unit;
+        speedPreference.AccessibleName = $"Plafond personnel en {SpeedUnits.Label(unit)}";
         settingsRange = range;
         ShowSettingsError(null);
         LayoutButtons();
@@ -58,7 +61,7 @@ internal sealed partial class Dashboard
     {
         Draw(g, "Réglages du tapis", 14, 12, 14, Ink, 2);
         Draw(g, "Poids pour les calories estimées (kg)", 14, 47, 11, Muted);
-        Draw(g, "Plafond personnel (km/h)", 14, 106, 11, Muted);
+        Draw(g, $"Plafond personnel ({SpeedUnits.Label(SettingsUnit)})", 14, 106, 11, Muted);
         PaintField(g, 65, weightPreference.Focused);
         PaintField(g, 124, speedPreference.Focused);
         using var brush = new SolidBrush(settingsError is null ? Muted : Color.FromArgb(255, 171, 162));

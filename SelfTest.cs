@@ -16,6 +16,8 @@ internal static class SelfTest
             results.Add("PASS Classic GATT: captured frame, checksum, truncation, and corrupt trailer.");
             CheckFtms();
             results.Add("PASS FTMS: ranges, fields, split notifications, absent steps, malformed packets.");
+            CheckSelections();
+            results.Add("PASS Selections: speed conversion and supported increments, four goal metrics and missing data.");
             CheckSessionAsync().GetAwaiter().GetResult();
             results.Add("PASS Session: pause, external speed update, reset, old packet, reconnect, idempotent export.");
             CheckDemoAsync().GetAwaiter().GetResult();
@@ -71,6 +73,36 @@ internal static class SelfTest
         Is(range == new SpeedRange(50, 400, 10) && range.Value.Fit(1200) == 400, "reported range");
         Is(SpeedRange.FromFtms(Convert.FromHexString("320090010000")) is null, "zero increment rejected");
         Is(PadProtocol.FtmsTargetSpeed(400).SequenceEqual(Convert.FromHexString("029001")), "FTMS speed encoding");
+    }
+
+    private static void CheckSelections()
+    {
+        var mph = SpeedUnit.MilesPerHour;
+        var kmh = SpeedUnit.KilometresPerHour;
+        var range = SpeedRange.Classic;
+        Is(SpeedUnits.Format(350, mph) == "2,17" && SpeedUnits.PaceSeconds(350, mph) == 1655,
+            "350 centi-km/h displays as 2.17 mph and 27:35 per mile");
+        Is(SpeedUnits.TryTarget(2.17m, range, mph, out int speed) && speed == 350 &&
+            SpeedUnits.TryTarget(3.73m, range, mph, out int max) && max == 600 &&
+            !SpeedUnits.TryTarget(3.74m, range, mph, out _) &&
+            !SpeedUnits.TryTarget(2.35m, range, kmh, out _), "speed input respects supported range and increments");
+        Is(new SessionGoal(GoalKind.Steps, 10000).Reached(10000, TimeSpan.Zero) &&
+            !new SessionGoal(GoalKind.Steps, 10000).Reached(null, TimeSpan.Zero), "steps threshold and missing value");
+        var active = new SessionGoal(GoalKind.ActiveMinutes, 110);
+        Is(active.Label == "1 h 50" && active.Reached(null, TimeSpan.FromMinutes(110)) &&
+            !active.Reached(null, TimeSpan.FromMinutes(109)) &&
+            !new SessionGoal(GoalKind.ActiveMinutes, 115).IsValid, "active time and ten-minute steps");
+        var countdown = new SessionGoal(GoalKind.ActiveMinutes, 10);
+        Is(countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(103)) == 497 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(599.8)) == 1 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(600)) == 0 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(601)) == 0 &&
+            new SessionGoal(GoalKind.Steps, 10000).ActiveSecondsRemaining(TimeSpan.Zero) is null,
+            "remaining active time rounds up and reaches zero at the goal");
+        Is(new SessionGoal(GoalKind.DistanceMetres, 3000).Reached(null, TimeSpan.Zero, metres: 3000) &&
+            !new SessionGoal(GoalKind.DistanceMetres, 3000).Reached(null, TimeSpan.Zero), "distance threshold");
+        Is(new SessionGoal(GoalKind.Kilocalories, 200).Reached(null, TimeSpan.Zero, calories: 200) &&
+            !new SessionGoal(GoalKind.Kilocalories, 200).Reached(null, TimeSpan.Zero, calories: 199), "energy threshold");
     }
 
     private static async Task CheckSessionAsync()
@@ -173,7 +205,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync(() => checks);
-                File.WriteAllText(reportPath, "PASS Real WinForms controls: repeated update checks, Classic start without app countdown, stopped preset, live preset/custom speed, pause/resume, saved position and finish.");
+                File.WriteAllText(reportPath, "PASS WinForms with simulated treadmill: updates, Classic start, direct speed selection, mph, goal countdown across pause/resume, saved position, goal stop confirmation, and tray disconnect.");
                 exitCode = 0;
             }
             catch (Exception e)
@@ -196,6 +228,11 @@ internal static class SelfTest
             TimeSpan.FromSeconds(1478), 820, 62, false, true, true, "Pause", true, false);
         Save(PanelMode.Full, "panneau", now);
         Save(PanelMode.Full, "pause", now with { Status = "En pause", Speed = 0, Action = "Reprendre" });
+        Save(PanelMode.Full, "temps-restant", now with
+        {
+            Time = TimeSpan.FromSeconds(103), Steps = 141, Metres = 57, Kcal = 3,
+            Goal = "10 min", GoalSecondsRemaining = 497
+        });
         Save(PanelMode.Strip, "bandeau", now);
         Save(PanelMode.Widget, "mini-widget", now);
         PadCandidate[] devices =
@@ -244,6 +281,14 @@ internal static class SelfTest
     {
         Is(PostMessage(window, 0x0100, (nuint)key, 1), "post a WM_KEYDOWN to the simulated application's window");
         Is(PostMessage(window, 0x0101, (nuint)key, unchecked((nint)0xC0000001)), "post the matching WM_KEYUP");
+    }
+
+    internal static void PostTestWheel(Control control, int delta)
+    {
+        Point screen = control.PointToScreen(new Point(control.Width / 2, control.Height / 2));
+        uint position = (ushort)screen.X | (uint)(ushort)screen.Y << 16;
+        Is(PostMessage(control.Handle, 0x020A, (uint)(ushort)delta << 16, (nint)position),
+            "post a WM_MOUSEWHEEL to the simulated application's window");
     }
 
     [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]

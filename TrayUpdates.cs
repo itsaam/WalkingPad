@@ -24,6 +24,7 @@ internal sealed partial class TrayController
         if (connectBusy) return;
         ClosePicker();
         dashboard.ClosePadSettings();
+        dashboard.CloseSelection();
         updatesVisible = true;
         if (checkNow || update is null && updateMessage is null)
             _ = CheckUpdatesAsync();
