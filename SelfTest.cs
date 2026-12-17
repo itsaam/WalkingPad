@@ -168,7 +168,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync();
-                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: connect, pause/resume, strip, widget, saved position, no Alt+Tab style, finish.");
+                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: inline settings, validation, connect, pause/resume, saved position, tray style, finish.");
                 exitCode = 0;
             }
             catch (Exception e)
@@ -202,6 +202,9 @@ internal static class SelfTest
         Save(PanelMode.Full, "connexion", now);
         form.UpdatePicker(new(devices, "Le service Bluetooth est déjà utilisé. Ferme Belt Control et KS Fit, puis réessaie."));
         Save(PanelMode.Full, "connexion-erreur", now);
+        form.UpdatePicker(null);
+        form.BeginPadSettings("75", "3,5", "Plage du profil : 0,5 à 6 km/h.");
+        Save(PanelMode.Full, "reglages", now);
         return;
 
         void Save(PanelMode mode, string name, DisplayState state)

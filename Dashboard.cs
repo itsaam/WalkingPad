@@ -17,7 +17,7 @@ internal sealed record DisplayState(
 internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
 internal sealed record UpdatePanel(string Repository, string Version, string Hint, string Action, bool Enabled);
 
-internal sealed class Dashboard : TrayForm
+internal sealed partial class Dashboard : TrayForm
 {
     private static readonly Color Surface = Color.FromArgb(19, 19, 19);
     private static readonly Color Outline = Color.FromArgb(52, 52, 52);
@@ -53,6 +53,20 @@ internal sealed class Dashboard : TrayForm
         BackColor = Surface;
         DoubleBuffered = true;
         Controls.Add(devices);
+        Controls.AddRange([weightPreference, speedPreference]);
+        foreach (var field in new[] { weightPreference, speedPreference })
+        {
+            field.Enter += (_, _) => Invalidate();
+            field.Leave += (_, _) => Invalidate();
+            field.KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    SaveSettings?.Invoke();
+                }
+            };
+        }
         devices.DrawItem += DrawCandidate;
         devices.SelectedIndexChanged += (_, _) => { if (picker is not null) LayoutPickerButtons(); };
         devices.DoubleClick += (_, _) => ChooseSelected();
@@ -95,7 +109,7 @@ internal sealed class Dashboard : TrayForm
 
     public event Action? Primary, Finish, ClosePanel, Expand, Escape;
     public event Action? ScanAgain, CancelPicker;
-    public event Action? OpenUpdates, UpdateAction, UpdateSettings, CloseUpdates;
+    public event Action? OpenUpdates, UpdateAction, CloseUpdates;
     internal event Action? PlacementChanged;
     public event Action<PadCandidate>? ChoosePad;
     public event Action<int>? AdjustSpeed;
@@ -165,7 +179,7 @@ internal sealed class Dashboard : TrayForm
     {
         if (state == next) return;
         state = next;
-        if (picker is null)
+        if (picker is null && updatePanel is null && !SettingsOpen)
             AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {FormatSpeed(next.Speed)} km/h. " +
                 $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
         LayoutButtons();
@@ -204,7 +218,9 @@ internal sealed class Dashboard : TrayForm
 
     private void LayoutButtons()
     {
-        devices.Visible = mode == PanelMode.Full && picker is { Results.Count: > 0 };
+        bool showSettings = mode == PanelMode.Full && SettingsOpen;
+        weightPreference.Visible = speedPreference.Visible = showSettings;
+        devices.Visible = mode == PanelMode.Full && !showSettings && updatePanel is null && picker is { Results.Count: > 0 };
         if (mode != PanelMode.Full)
         {
             foreach (var b in buttons.Values) b.Visible = false;
@@ -213,15 +229,20 @@ internal sealed class Dashboard : TrayForm
             return;
         }
 
+        if (showSettings)
+        {
+            LayoutSettingsButtons();
+            return;
+        }
+
+        foreach (string key in new[] { "saveSettings", "backSettings" })
+            if (buttons.TryGetValue(key, out var item)) item.Visible = false;
+
         if (updatePanel is not null)
         {
             foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
                 if (buttons.TryGetValue(key, out var item)) item.Visible = false;
             ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
-            var settings = ActionAt("updateSettings", "Configurer le dépôt GitHub", null, 183, 41, 87, 30, () => UpdateSettings?.Invoke());
-            settings.Caption = "Réglages";
-            settings.Bordered = true;
-            settings.Enabled = updatePanel.Action is not ("Téléchargement…" or "Vérification…");
             var action = ActionAt("updateAction", updatePanel.Action, null, 14, 232, 153, 33, () => UpdateAction?.Invoke());
             action.Caption = updatePanel.Action;
             action.Primary = true;
@@ -231,7 +252,7 @@ internal sealed class Dashboard : TrayForm
             return;
         }
 
-        foreach (string key in new[] { "updateAction", "backUpdates", "updateSettings" })
+        foreach (string key in new[] { "updateAction", "backUpdates" })
             if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         if (picker is not null)
         {
@@ -348,6 +369,11 @@ internal sealed class Dashboard : TrayForm
         using var rounded = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), mode == PanelMode.Full ? 12 : 9);
         using var stroke = new Pen(Outline);
         g.DrawPath(stroke, rounded);
+        if (mode == PanelMode.Full && SettingsOpen)
+        {
+            PaintSettings(g);
+            return;
+        }
         if (mode == PanelMode.Full && updatePanel is { } updates)
         {
             Draw(g, "Mises à jour", 14, 12, 14, Ink, 2);
