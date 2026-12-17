@@ -844,13 +844,16 @@ internal sealed partial class TrayController : ApplicationContext
             throw new InvalidOperationException("Un seul clic doit fermer le menu et écrire la consigne une seule fois.");
 
         Click("speed");
+        SelfTest.PostTestWheel(wheel, -240);
         SelfTest.PostTestKey(wheel.Handle, Keys.Down);
-        SelfTest.PostTestKey(wheel.Handle, Keys.Down);
+        SelfTest.PostTestWheel(wheel, 120);
         await WaitFor(() => speed == 270 && target == 270 && !speedBusy, "speed wheel settles at new value");
+        SelfTest.PostTestWheel(wheel, -120);
         SelfTest.PostTestKey(wheel.Handle, Keys.Escape);
         await WaitFor(() => !dashboard.SelectionOpen, "escape closes the speed picker");
-        if (simulated.SpeedWriteCount != writes + 2)
-            throw new InvalidOperationException("Fermer le menu ne doit ni modifier la vitesse ni arrêter la bande.");
+        await Task.Delay(250);
+        if (speed != 270 || simulated.SpeedWriteCount != writes + 2)
+            throw new InvalidOperationException("Un défilement annulé ne doit ni modifier la vitesse ni arrêter la bande.");
 
         var input = OpenCustomSpeed();
         await WaitFor(() => input.Focused, "custom input receives keyboard focus");
