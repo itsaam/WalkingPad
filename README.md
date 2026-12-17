@@ -8,4 +8,4 @@ A Windows tray controller for Bluetooth walking pads. Pause and resume a session
 
 Download `WalkingPad-win-x64.msi` from the [latest release](https://github.com/itsaam/WalkingPad/releases/latest). Open WalkingPad from the Start menu and choose your treadmill. Classic WalkingPad models and compatible FTMS treadmills are supported.
 
-Updates are offered inside the app. A private repository requires a fine-grained GitHub token with **Contents: read** for this repository. WalkingPad stores it in Windows Credential Manager.
+WalkingPad checks public GitHub releases for updates. Open **Mises à jour** in the tray menu to check manually and launch the installer.

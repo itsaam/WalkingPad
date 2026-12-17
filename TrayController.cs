@@ -51,7 +51,7 @@ internal sealed partial class TrayController : ApplicationContext
         menu.Items.Add(screenItem);
         menu.Opening += (_, _) => RefreshMonitors();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
-        menu.Items.Add("Réglages…", null, (_, _) => EditPreferences());
+        menu.Items.Add("Réglages du tapis…", null, (_, _) => OpenPadPreferences());
         menu.Items.Add("Ouvrir le dossier des séances", null, (_, _) => OpenSessions());
         menu.Items.Add("Enregistrer une séance interrompue…", null, async (_, _) => await SaveInterruptedAsync());
         menu.Items.Add(new ToolStripSeparator());
@@ -68,11 +68,12 @@ internal sealed partial class TrayController : ApplicationContext
         dashboard.CancelPicker += ClosePicker;
         dashboard.OpenUpdates += ShowUpdates;
         dashboard.UpdateAction += async () => await UpdateActionAsync();
-        dashboard.UpdateSettings += EditUpdateSettings;
+        dashboard.SaveSettings += SavePadPreferences;
         dashboard.CloseUpdates += HideUpdates;
         dashboard.Escape += async () =>
         {
-            if (updatesVisible) HideUpdates();
+            if (dashboard.SettingsOpen) dashboard.ClosePadSettings();
+            else if (updatesVisible) HideUpdates();
             else if (picker is not null) ClosePicker();
             else if (IsStarting || speed > 0)
                 await PrimaryAsync();
@@ -354,6 +355,7 @@ internal sealed partial class TrayController : ApplicationContext
 
     private void SetPicker(PadPicker? next)
     {
+        if (next is not null) dashboard.ClosePadSettings();
         if (next is not null && updatesVisible) HideUpdates();
         picker = next;
         dashboard.UpdatePicker(next);
@@ -524,6 +526,7 @@ internal sealed partial class TrayController : ApplicationContext
 
     private void HidePanel()
     {
+        dashboard.ClosePadSettings();
         HideUpdates();
         ClosePicker();
         if (preferences.Pinned is PanelMode pinned)
@@ -597,38 +600,52 @@ internal sealed partial class TrayController : ApplicationContext
             });
     }
 
-    private void EditPreferences()
+    private void OpenPadPreferences()
     {
-        using var settings = new TrayForm
-        {
-            Text = "Réglages WalkingPad", StartPosition = FormStartPosition.CenterScreen,
-            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-            ClientSize = new(360, 179)
-        };
-        var weight = new NumericUpDown { Left = 264, Top = 13, Width = 75, Minimum = 0, Maximum = 350,
-            Value = preferences.Weight ?? 0, AccessibleName = "Poids en kilogrammes" };
-        var limit = new NumericUpDown { Left = 264, Top = 49, Width = 75, Minimum = 0, Maximum = 30,
-            DecimalPlaces = 1, Increment = .1m, Value = (preferences.Ceiling ?? 0) / 100m, AccessibleName = "Plafond en kilomètres par heure" };
-        var ok = new Button { Left = 252, Top = 132, Width = 87, Text = "Enregistrer", DialogResult = DialogResult.OK };
+        if (connectBusy) return;
+        ClosePicker();
+        HideUpdates();
+        Open();
         string range = pad?.Limits is { } reported
             ? $"Plage du profil : {reported.Min / 100m:0.##} à {reported.Max / 100m:0.##} km/h." : "Plage du tapis : inconnue.";
-        settings.Controls.AddRange([
-            new Label { Left = 12, Top = 16, AutoSize = true, Text = "Poids pour les calories estimées (kg)" }, weight,
-            new Label { Left = 12, Top = 52, AutoSize = true, Text = "Plafond personnel (km/h)" }, limit,
-            new Label { Left = 12, Top = 83, AutoSize = true, Text = "Laisse 0 pour désactiver le réglage." },
-            new Label { Left = 12, Top = 108, AutoSize = true, Text = range }, ok]);
-        settings.AcceptButton = ok;
-        if (settings.ShowDialog(dashboard) != DialogResult.OK) return;
-        if (pad?.Limits is { } currentLimits && limit.Value > 0 && limit.Value * 100 < currentLimits.Min)
+        dashboard.BeginPadSettings(preferences.Weight?.ToString("0.##", CultureInfo.CurrentCulture) ?? "",
+            preferences.Ceiling is { } ceiling ? (ceiling / 100m).ToString("0.##", CultureInfo.CurrentCulture) : "", range);
+    }
+
+    private void SavePadPreferences()
+    {
+        if (!dashboard.SettingsOpen) return;
+        if (!TrySetting(dashboard.WeightInput, 350, out decimal weight) ||
+            !TrySetting(dashboard.SpeedInput, 30, out decimal limit) || limit * 100 != decimal.Truncate(limit * 100))
         {
-            ShowMessage("Le plafond doit être au moins égal à la vitesse minimale du tapis.",
-                "Plafond de vitesse", MessageBoxIcon.Information);
+            dashboard.ShowSettingsError("Saisis un poids entre 0 et 350 kg et un plafond entre 0 et 30 km/h.");
             return;
         }
-        preferences = preferences with { Weight = weight.Value > 0 ? weight.Value : null,
-            Ceiling = limit.Value > 0 ? (int)(limit.Value * 100) : null };
+        if (pad?.Limits is { } currentLimits && limit > 0 && limit * 100 < currentLimits.Min)
+        {
+            dashboard.ShowSettingsError($"Le plafond doit être d’au moins {currentLimits.Min / 100m:0.##} km/h pour ce tapis.");
+            return;
+        }
+        var changed = preferences with { Weight = weight > 0 ? weight : null,
+            Ceiling = limit > 0 ? (int)(limit * 100) : null };
+        try { changed.Save(root); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            dashboard.ShowSettingsError("Impossible d’enregistrer les réglages sur ce PC.");
+            return;
+        }
+        preferences = changed;
         if (pad?.Limits is { } limits) target = FitSpeed(limits, target);
-        SavePreferences();
+        dashboard.ClosePadSettings();
+        Draw(DateTimeOffset.UtcNow);
+    }
+
+    private static bool TrySetting(string text, decimal max, out decimal value)
+    {
+        text = text.Trim();
+        value = 0;
+        return text.Length == 0 || decimal.TryParse(text.Replace(',', '.'), NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out value) && value >= 0 && value <= max;
     }
 
     private void SavePreferences()
@@ -688,8 +705,20 @@ internal sealed partial class TrayController : ApplicationContext
     internal async Task SimulateUiAsync()
     {
         SelfTest.CheckTrayStyle(dashboard.Handle);
-        using (var updateSettings = new UpdateSettingsDialog("itsaam/WalkingPad"))
-            SelfTest.CheckTrayStyle(updateSettings.Handle);
+        nint dashboardWindow = dashboard.Handle;
+        OpenPadPreferences();
+        if (!dashboard.SettingsOpen || dashboard.Handle != dashboardWindow ||
+            dashboard.Controls["weightPreference"] is not TextBox { Visible: true } weightField ||
+            dashboard.Controls["speedPreference"] is not TextBox { Visible: true } speedField)
+            throw new InvalidOperationException("Les réglages doivent rester dans le panneau.");
+        speedField.Text = "31";
+        Click("saveSettings");
+        if (!dashboard.SettingsOpen) throw new InvalidOperationException("Un plafond invalide a été enregistré.");
+        weightField.Text = "100";
+        speedField.Text = "3,5";
+        Click("saveSettings");
+        if (dashboard.SettingsOpen || Preferences.Load(root) is not { Weight: 100, Ceiling: 350 })
+            throw new InvalidOperationException("Les réglages intégrés n’ont pas été enregistrés.");
         menu.Show(dashboard, new Point(5, 6));
         if (menu.Items.Count == 0 || !menu.Visible || !SystemInformation.HighContrast &&
             (menu.Region is null || menu.Region.IsVisible(0, 0) || !menu.Region.IsVisible(14, 14)))
@@ -791,7 +820,7 @@ internal sealed partial class TrayController : ApplicationContext
     }
 
     private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling,
-        string? Monitor = null, string? Repository = null, PanelOffset? Offset = null)
+        string? Monitor = null, PanelOffset? Offset = null)
     {
         public static Preferences Load(string root)
         {
@@ -801,7 +830,7 @@ internal sealed partial class TrayController : ApplicationContext
                 if (p is not null)
                     return new(p.Pinned is PanelMode.Strip or PanelMode.Widget ? p.Pinned : null,
                         p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null,
-                        p.Monitor, p.Repository is null ? null : GitHubUpdates.NormalizeRepository(p.Repository) ?? "",
+                        p.Monitor,
                         p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }

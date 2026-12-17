@@ -28,9 +28,9 @@ internal static class GitHubUpdates
             ? candidate : null;
     }
 
-    internal static async Task<WalkingPadRelease?> CheckAsync(string repository, Version current, string? token, CancellationToken ct)
+    internal static async Task<WalkingPadRelease?> CheckAsync(string repository, Version current, CancellationToken ct)
     {
-        using var request = Request(repository, "latest", token, "application/vnd.github+json");
+        using var request = Request(repository, "latest", "application/vnd.github+json");
         using var response = await http.SendAsync(request, ct);
         EnsureSuccess(response);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(ct));
@@ -60,21 +60,20 @@ internal static class GitHubUpdates
         return new(repository, version, id, size, digest[7..]);
     }
 
-    internal static async Task<string> DownloadAsync(WalkingPadRelease release, string? token, string root, CancellationToken ct)
+    internal static async Task<string> DownloadAsync(WalkingPadRelease release, string root, CancellationToken ct)
     {
         Directory.CreateDirectory(root);
         string path = Path.Combine(root, $"{Guid.NewGuid():N}.msi");
         string temporary = path + ".tmp";
         try
         {
-            using var request = Request(release.Repository, $"assets/{release.AssetId}", token, "application/octet-stream");
+            using var request = Request(release.Repository, $"assets/{release.AssetId}", "application/octet-stream");
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.TemporaryRedirect)
             {
                 var location = response.Headers.Location;
                 if (!IsAssetRedirect(location))
                     throw new InvalidDataException("GitHub a renvoyé une destination de téléchargement inattendue.");
-                // Release CDN links are pre-authorized; never send the repository token to them.
                 using var redirected = await http.GetAsync(location!, HttpCompletionOption.ResponseHeadersRead, ct);
                 await WriteVerifiedAsync(redirected, release, temporary, ct);
             }
@@ -120,7 +119,7 @@ internal static class GitHubUpdates
         await CopyVerifiedAsync(source, target, release.Size, release.Digest, token);
     }
 
-    private static HttpRequestMessage Request(string repository, string releasePath, string? token, string accept)
+    private static HttpRequestMessage Request(string repository, string releasePath, string accept)
     {
         if (NormalizeRepository(repository) != repository)
             throw new ArgumentException("Indique un dépôt GitHub au format propriétaire/dépôt.", nameof(repository));
@@ -128,7 +127,6 @@ internal static class GitHubUpdates
         request.Headers.UserAgent.ParseAdd("WalkingPad-Windows");
         request.Headers.Accept.ParseAdd(accept);
         request.Headers.Add("X-GitHub-Api-Version", "2026-03-10");
-        if (!string.IsNullOrEmpty(token)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return request;
     }
 
@@ -137,9 +135,8 @@ internal static class GitHubUpdates
         if (response.IsSuccessStatusCode) return;
         throw new HttpRequestException(response.StatusCode switch
         {
-            HttpStatusCode.NotFound => "Dépôt privé inaccessible ou aucune release publiée. Vérifie le dépôt et le jeton.",
-            HttpStatusCode.Unauthorized => "GitHub a refusé le jeton. Vérifie son accès au dépôt.",
-            HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests => "GitHub a refusé la requête. Vérifie les accès ou réessaie plus tard.",
+            HttpStatusCode.NotFound => "Aucune mise à jour publiée sur le dépôt GitHub public.",
+            HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests => "GitHub a différé la vérification. Réessaie plus tard.",
             _ => $"GitHub a renvoyé une erreur ({(int)response.StatusCode})."
         });
     }
