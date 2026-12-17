@@ -13,7 +13,7 @@ internal readonly record struct PanelOffset(double X, double Y);
 internal sealed record DisplayState(
     string Name, string Status, int? Speed, int Target, int? Steps, TimeSpan Time, int? Metres, int? Kcal,
     bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned,
-    SpeedUnit Unit = SpeedUnit.KilometresPerHour, string Goal = "Objectif");
+    SpeedUnit Unit = SpeedUnit.KilometresPerHour, string Goal = "Objectif", long? GoalSecondsRemaining = null);
 
 internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
 internal sealed record UpdatePanel(string Repository, string Version, string Hint, string Action, bool Enabled);
@@ -298,6 +298,12 @@ internal sealed partial class Dashboard : TrayForm
         var goalButton = ActionAt("goal", $"Objectif de séance : {goal}", null, 178, 200, 92, 29,
             () => GoalMenu?.Invoke(buttons["goal"]));
         goalButton.Caption = goal;
+        if (state?.GoalSecondsRemaining is long seconds)
+        {
+            string remaining = FormatClock(seconds);
+            goalButton.Caption = $"Reste {remaining}";
+            goalButton.AccessibleName = $"Objectif de séance : {goal}. Temps actif restant : {remaining}.";
+        }
         goalButton.Bordered = true;
         string title = state?.Action ?? "Connecter";
         string? icon = title == "Pause" ? "PauseHeroiconsFine" : title is "Reprendre" or "Démarrer" ? "Play" : null;
@@ -445,10 +451,7 @@ internal sealed partial class Dashboard : TrayForm
         Draw(g, "Pas", 14, 58, 11, Muted);
         Draw(g, FormatSteps(model.Steps), 13, 72, 30, Ink, 2);
         Line(g, 14, 113, 270, 113);
-        var elapsed = (int)model.Time.TotalSeconds;
-        string time = elapsed < 3600 ? $"{elapsed / 60:00}:{elapsed % 60:00}" :
-            $"{elapsed / 3600}:{elapsed / 60 % 60:00}:{elapsed % 60:00}";
-        Stat(g, "Temps actif", time, 14, 125);
+        Stat(g, "Temps actif", FormatClock((long)model.Time.TotalSeconds), 14, 125);
         Stat(g, "Distance", FormatDistance(model.Metres), 144, 125);
         var pace = SpeedUnits.PaceSeconds(model.Speed ?? 0, model.Unit);
         Stat(g, "Allure actuelle", pace > 0 ? $"{pace / 60}:{pace % 60:00} {SpeedUnits.PaceUnit(model.Unit)}" : "–", 14, 163);
@@ -510,6 +513,8 @@ internal sealed partial class Dashboard : TrayForm
     }
 
     private static string FormatSteps(int? count) => count?.ToString("N0", French) ?? "–";
+    private static string FormatClock(long seconds) => seconds < 3600 ? $"{seconds / 60:00}:{seconds % 60:00}" :
+        $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}";
     private static string FormatDistance(int? metres) => metres is int m ? (m / 1000m).ToString("0.00", French) + " km" : "–";
     private int Px(int units) => (int)Math.Round(units * DeviceDpi / 96f);
 

@@ -20,6 +20,10 @@ internal sealed record SessionGoal(GoalKind Kind, int Target)
             Target % 60 == 0 ? $"{Target / 60} h" : $"{Target / 60} h {Target % 60:00}"
     };
 
+    internal long? ActiveSecondsRemaining(TimeSpan activeTime) => Kind == GoalKind.ActiveMinutes && IsValid
+        ? (long)Math.Ceiling(Math.Max(0, (TimeSpan.FromMinutes(Target) - activeTime).TotalSeconds))
+        : null;
+
     internal bool Reached(int? steps, TimeSpan activeTime, int? metres = null, int? calories = null) =>
         IsValid && (Kind switch
         {

@@ -92,6 +92,13 @@ internal static class SelfTest
         Is(active.Label == "1 h 50" && active.Reached(null, TimeSpan.FromMinutes(110)) &&
             !active.Reached(null, TimeSpan.FromMinutes(109)) &&
             !new SessionGoal(GoalKind.ActiveMinutes, 115).IsValid, "active time and ten-minute steps");
+        var countdown = new SessionGoal(GoalKind.ActiveMinutes, 10);
+        Is(countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(103)) == 497 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(599.8)) == 1 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(600)) == 0 &&
+            countdown.ActiveSecondsRemaining(TimeSpan.FromSeconds(601)) == 0 &&
+            new SessionGoal(GoalKind.Steps, 10000).ActiveSecondsRemaining(TimeSpan.Zero) is null,
+            "remaining active time rounds up and reaches zero at the goal");
         Is(new SessionGoal(GoalKind.DistanceMetres, 3000).Reached(null, TimeSpan.Zero, metres: 3000) &&
             !new SessionGoal(GoalKind.DistanceMetres, 3000).Reached(null, TimeSpan.Zero), "distance threshold");
         Is(new SessionGoal(GoalKind.Kilocalories, 200).Reached(null, TimeSpan.Zero, calories: 200) &&
@@ -198,7 +205,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync(() => checks);
-                File.WriteAllText(reportPath, "PASS WinForms with simulated treadmill: updates, Classic start, direct presets, snapping speed wheel, numeric entry, mph, pause/resume, saved position, goal stop confirmation, and tray disconnect.");
+                File.WriteAllText(reportPath, "PASS WinForms with simulated treadmill: updates, Classic start, direct speed selection, mph, goal countdown across pause/resume, saved position, goal stop confirmation, and tray disconnect.");
                 exitCode = 0;
             }
             catch (Exception e)
@@ -221,6 +228,11 @@ internal static class SelfTest
             TimeSpan.FromSeconds(1478), 820, 62, false, true, true, "Pause", true, false);
         Save(PanelMode.Full, "panneau", now);
         Save(PanelMode.Full, "pause", now with { Status = "En pause", Speed = 0, Action = "Reprendre" });
+        Save(PanelMode.Full, "temps-restant", now with
+        {
+            Time = TimeSpan.FromSeconds(103), Steps = 141, Metres = 57, Kcal = 3,
+            Goal = "10 min", GoalSecondsRemaining = 497
+        });
         Save(PanelMode.Strip, "bandeau", now);
         Save(PanelMode.Widget, "mini-widget", now);
         PadCandidate[] devices =

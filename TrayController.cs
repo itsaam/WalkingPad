@@ -533,7 +533,8 @@ internal sealed partial class TrayController : ApplicationContext
             session.EstimatedKcal(preferences.Weight), session.Kcal is not null,
             CanSetSpeed,
             enabled, action, session.StartedAt is not null && !finishing && !IsStarting && !stopBusy,
-            preferences.Pinned is not null, preferences.Unit, preferences.Goal?.Label ?? "Objectif"));
+            preferences.Pinned is not null, preferences.Unit, preferences.Goal?.Label ?? "Objectif",
+            session.StartedAt is not null ? preferences.Goal?.ActiveSecondsRemaining(session.ActiveTime) : null));
 
         bool canConnect() => !demo && (pad is null || !HasFreshSpeed && speed is not > 0 && !IsStarting);
     }
@@ -882,6 +883,16 @@ internal sealed partial class TrayController : ApplicationContext
             simulated.SpeedWriteCount != writes + 3 || !dashboard.AccessibleDescription!.Contains("1,43 mph"))
             throw new InvalidOperationException("Changer l’unité doit convertir l’affichage sans écrire de vitesse.");
 
+        Click("goal");
+        Click("wheelTabActiveMinutes");
+        Click("wheelConfirm");
+        var activeGoal = new SessionGoal(GoalKind.ActiveMinutes, 30);
+        var goalButton = dashboard.Controls["goal"]!;
+        string? remaining = goalButton.AccessibleName;
+        if (preferences.Goal != activeGoal || remaining?.Contains("Temps actif restant") != true)
+            throw new InvalidOperationException("Le bouton d’objectif doit afficher le temps restant pendant la séance.");
+        await WaitFor(() => goalButton.AccessibleName != remaining, "active walking advances the goal countdown");
+
         var disconnect = menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Déconnecter le tapis");
         disconnect.PerformClick();
         if (pad != simulated || simulated.StopWriteCount != 0)
@@ -890,9 +901,10 @@ internal sealed partial class TrayController : ApplicationContext
         await WaitFor(() => speed == 0 && stopRequestedAt is null, "confirmed pause");
         var savedSteps = session.Steps;
         var savedTime = session.ActiveTime;
+        remaining = goalButton.AccessibleName;
         await Task.Delay(1100);
-        if (session.Steps != savedSteps || session.ActiveTime != savedTime)
-            throw new InvalidOperationException("Le cumul a changé pendant la pause.");
+        if (session.Steps != savedSteps || session.ActiveTime != savedTime || goalButton.AccessibleName != remaining)
+            throw new InvalidOperationException("Le cumul ou le temps restant a changé pendant la pause.");
 
         SetPin(PanelMode.Strip);
         if (dashboard.Mode != PanelMode.Strip || !dashboard.TopMost) throw new InvalidOperationException("Bandeau absent.");
@@ -919,6 +931,7 @@ internal sealed partial class TrayController : ApplicationContext
         Click("expand");
         Click("primary");
         await WaitFor(() => speed > 0 && session.Steps > savedSteps, "resume preserves counters");
+        await WaitFor(() => goalButton.AccessibleName != remaining, "goal countdown resumes with active walking");
         if (session.Id != id) throw new InvalidOperationException("La reprise a créé une autre séance.");
         Click("goal");
         Click("wheelTabActiveMinutes");
@@ -929,8 +942,8 @@ internal sealed partial class TrayController : ApplicationContext
         SelfTest.PostTestWheel(wheel, 120);
         await WaitFor(() => wheel.Value == 30, "mouse wheel goes back ten minutes");
         Snapshot("goal-wheel.png");
-        if (preferences.Goal is not null)
-            throw new InvalidOperationException("Changer d’objectif ne doit pas l’activer.");
+        if (preferences.Goal != activeGoal)
+            throw new InvalidOperationException("Faire défiler un objectif ne doit pas le modifier.");
         Click("wheelTabKilocalories");
         Click("wheelTabDistanceMetres");
         Click("wheelTabSteps");
@@ -939,7 +952,7 @@ internal sealed partial class TrayController : ApplicationContext
             throw new InvalidOperationException("La saisie de l’objectif doit rester dans le panneau.");
         goalInput.Text = ((session.Steps ?? 0) + 1).ToString(CultureInfo.InvariantCulture);
         Click("wheelEntryAccept");
-        if (preferences.Goal is not null)
+        if (preferences.Goal != activeGoal)
             throw new InvalidOperationException("La saisie d’un objectif doit être confirmée.");
         simulated.HoldStopConfirmation = true;
         int stops = simulated.StopWriteCount;
