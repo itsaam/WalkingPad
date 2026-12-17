@@ -36,6 +36,8 @@ internal sealed partial class TrayController : ApplicationContext
             demo ? "WalkingPadController-Demo" : "WalkingPadController");
         preferences = Preferences.Load(root);
         dashboard.TargetMonitor = preferences.Monitor;
+        dashboard.TargetOffset = preferences.Offset;
+        dashboard.PlacementChanged += () => SetPlacement(dashboard.TargetMonitor, dashboard.TargetOffset);
         tray = new NotifyIcon { Icon = Art.TrayIcon, Text = "WalkingPad", Visible = true, ContextMenuStrip = menu };
         menu.Items.Add("Ouvrir les commandes", null, (_, _) => Open());
         menu.Items.Add("Choisir un tapis…", null, async (_, _) => await SelectPadAsync());
@@ -569,14 +571,21 @@ internal sealed partial class TrayController : ApplicationContext
             };
             item.Click += (_, _) =>
             {
-                preferences = preferences with { Monitor = screen.DeviceName };
-                dashboard.TargetMonitor = screen.DeviceName;
-                SavePreferences();
+                SetPlacement(screen.DeviceName, preferences.Monitor == screen.DeviceName ? preferences.Offset : null);
                 if (!dashboard.Visible) Open();
                 else dashboard.SetMode(dashboard.Mode, reposition: true);
             };
             monitors.Items.Add(item);
         }
+    }
+
+    private void SetPlacement(string? monitor, PanelOffset? offset)
+    {
+        if (preferences.Monitor == monitor && preferences.Offset == offset) return;
+        preferences = preferences with { Monitor = monitor, Offset = offset };
+        dashboard.TargetMonitor = monitor;
+        dashboard.TargetOffset = offset;
+        SavePreferences();
     }
 
     private void ScreensChanged(object? sender, EventArgs e)
@@ -590,7 +599,7 @@ internal sealed partial class TrayController : ApplicationContext
 
     private void EditPreferences()
     {
-        using var settings = new Form
+        using var settings = new TrayForm
         {
             Text = "Réglages WalkingPad", StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
@@ -678,6 +687,9 @@ internal sealed partial class TrayController : ApplicationContext
 
     internal async Task SimulateUiAsync()
     {
+        SelfTest.CheckTrayStyle(dashboard.Handle);
+        using (var updateSettings = new UpdateSettingsDialog("itsaam/WalkingPad"))
+            SelfTest.CheckTrayStyle(updateSettings.Handle);
         menu.Show(dashboard, new Point(5, 6));
         if (menu.Items.Count == 0 || !menu.Visible || !SystemInformation.HighContrast &&
             (menu.Region is null || menu.Region.IsVisible(0, 0) || !menu.Region.IsVisible(14, 14)))
@@ -729,10 +741,26 @@ internal sealed partial class TrayController : ApplicationContext
 
         SetPin(PanelMode.Strip);
         if (dashboard.Mode != PanelMode.Strip || !dashboard.TopMost) throw new InvalidOperationException("Bandeau absent.");
+        SelfTest.CheckTrayStyle(dashboard.Handle);
+        var compactScreen = Screen.FromRectangle(dashboard.Bounds);
+        var compactArea = compactScreen.WorkingArea;
+        // Put the strip near the bottom edge so the expanded dashboard must move upward.
+        dashboard.Location = new(compactArea.Left + 62, compactArea.Bottom - dashboard.Height - 26);
+        dashboard.RememberCompactPosition();
+        Point compactLocation = dashboard.Location;
+        PanelOffset? savedOffset = preferences.Offset;
         Click("expand");
         if (dashboard.Mode != PanelMode.Full) throw new InvalidOperationException("Panneau non ouvert.");
+        if (dashboard.Left != compactLocation.X || dashboard.Top >= compactLocation.Y ||
+            dashboard.Bottom > compactArea.Bottom)
+            throw new InvalidOperationException("Le panneau n’a pas gardé l’ancre du bandeau en s’agrandissant.");
+        Click("close");
+        if (dashboard.Mode != PanelMode.Strip || dashboard.Location != compactLocation ||
+            savedOffset is null || Preferences.Load(root).Offset != savedOffset)
+            throw new InvalidOperationException("La position du bandeau a été perdue au repli ou à l’enregistrement.");
         SetPin(PanelMode.Widget);
         if (dashboard.Mode != PanelMode.Widget || !dashboard.TopMost) throw new InvalidOperationException("Mini-widget absent.");
+        SelfTest.CheckTrayStyle(dashboard.Handle);
         Click("expand");
         Click("primary");
         await WaitFor(() => speed > 0 && session.Steps > savedSteps, "resume preserves counters");
@@ -763,7 +791,7 @@ internal sealed partial class TrayController : ApplicationContext
     }
 
     private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling,
-        string? Monitor = null, string? Repository = null)
+        string? Monitor = null, string? Repository = null, PanelOffset? Offset = null)
     {
         public static Preferences Load(string root)
         {
@@ -773,7 +801,8 @@ internal sealed partial class TrayController : ApplicationContext
                 if (p is not null)
                     return new(p.Pinned is PanelMode.Strip or PanelMode.Widget ? p.Pinned : null,
                         p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null,
-                        p.Monitor, p.Repository is null ? null : GitHubUpdates.NormalizeRepository(p.Repository) ?? "");
+                        p.Monitor, p.Repository is null ? null : GitHubUpdates.NormalizeRepository(p.Repository) ?? "",
+                        p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             return new(null, null, null);

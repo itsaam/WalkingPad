@@ -8,6 +8,8 @@ namespace WalkingPad;
 
 internal enum PanelMode { Full, Strip, Widget }
 
+internal readonly record struct PanelOffset(double X, double Y);
+
 internal sealed record DisplayState(
     string Name, string Status, int? Speed, int Target, int? Steps, TimeSpan Time, int? Metres, int? Kcal,
     bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned);
@@ -15,7 +17,7 @@ internal sealed record DisplayState(
 internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
 internal sealed record UpdatePanel(string Repository, string Version, string Hint, string Action, bool Enabled);
 
-internal sealed class Dashboard : Form
+internal sealed class Dashboard : TrayForm
 {
     private static readonly Color Surface = Color.FromArgb(19, 19, 19);
     private static readonly Color Outline = Color.FromArgb(52, 52, 52);
@@ -48,7 +50,6 @@ internal sealed class Dashboard : Form
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
-        ShowInTaskbar = false;
         BackColor = Surface;
         DoubleBuffered = true;
         Controls.Add(devices);
@@ -61,7 +62,7 @@ internal sealed class Dashboard : Form
         };
         KeyPreview = true;
         SetMode(PanelMode.Full, reposition: false);
-        DpiChanged += (_, _) => SetMode(mode, reposition: TargetMonitor is not null);
+        DpiChanged += (_, _) => SetMode(mode, reposition: TargetMonitor is not null && dragStart is null);
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Escape?.Invoke(); }
@@ -87,18 +88,21 @@ internal sealed class Dashboard : Form
             if (dragStart is null) return;
             dragStart = null;
             Capture = false;
-            if (!dragged) Expand?.Invoke();
+            if (dragged) RememberCompactPosition();
+            else Expand?.Invoke();
         };
     }
 
     public event Action? Primary, Finish, ClosePanel, Expand, Escape;
     public event Action? ScanAgain, CancelPicker;
     public event Action? OpenUpdates, UpdateAction, UpdateSettings, CloseUpdates;
+    internal event Action? PlacementChanged;
     public event Action<PadCandidate>? ChoosePad;
     public event Action<int>? AdjustSpeed;
     public event Action<Control>? PinMenu;
     public PanelMode Mode => mode;
     internal string? TargetMonitor;
+    internal PanelOffset? TargetOffset;
 
     internal void UpdateRelease(UpdatePanel? state, bool available)
     {
@@ -121,7 +125,7 @@ internal sealed class Dashboard : Form
             Screen? preferred = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == TargetMonitor);
             Screen screen = preferred ?? (TargetMonitor is not null ? Screen.PrimaryScreen : null) ?? Screen.FromPoint(Cursor.Position);
             Location = PanelLocation(screen.WorkingArea, screen.Bounds, Size, Px(12),
-                left: preferred is { Primary: false });
+                left: preferred is { Primary: false }, offset: preferred is null ? null : TargetOffset, dpi: DeviceDpi);
         }
         using var rounded = Rounded(new RectangleF(0, 0, ClientSize.Width, ClientSize.Height), Px(mode == PanelMode.Full ? 12 : 9));
         var old = Region;
@@ -131,13 +135,31 @@ internal sealed class Dashboard : Form
         Invalidate();
     }
 
-    internal static Point PanelLocation(Rectangle work, Rectangle bounds, Size panel, int margin, bool left)
+    internal void RememberCompactPosition()
     {
-        int x = left ? work.Left + margin : work.Right - panel.Width - margin;
-        int y = work.Top > bounds.Top ? work.Top + margin : work.Bottom - panel.Height - margin;
-        return new(Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - panel.Width)),
-            Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - panel.Height)));
+        if (mode == PanelMode.Full) return;
+        var screen = Screen.FromRectangle(Bounds);
+        var work = screen.WorkingArea;
+        Location = FitInWorkArea(work, Size, Location);
+        TargetMonitor = screen.DeviceName;
+        TargetOffset = new((Left - work.Left) * 96d / DeviceDpi, (Top - work.Top) * 96d / DeviceDpi);
+        PlacementChanged?.Invoke();
     }
+
+    internal static Point PanelLocation(Rectangle work, Rectangle bounds, Size panel, int margin, bool left,
+        PanelOffset? offset = null, int dpi = 96)
+    {
+        // Fit each window size independently so expanding near an edge cannot overwrite the saved anchor.
+        Point anchor = offset is { } saved
+            ? new(work.Left + (int)Math.Round(saved.X * dpi / 96d), work.Top + (int)Math.Round(saved.Y * dpi / 96d))
+            : new(left ? work.Left + margin : work.Right - panel.Width - margin,
+                work.Top > bounds.Top ? work.Top + margin : work.Bottom - panel.Height - margin);
+        return FitInWorkArea(work, panel, anchor);
+    }
+
+    private static Point FitInWorkArea(Rectangle work, Size panel, Point anchor) =>
+        new(Math.Clamp(anchor.X, work.Left, Math.Max(work.Left, work.Right - panel.Width)),
+            Math.Clamp(anchor.Y, work.Top, Math.Max(work.Top, work.Bottom - panel.Height)));
 
     public void UpdateState(DisplayState next)
     {

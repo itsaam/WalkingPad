@@ -1,4 +1,5 @@
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -24,7 +25,15 @@ internal static class SelfTest
             var position = Dashboard.PanelLocation(new(-1080, 0, 1080, 1880), new(-1080, 0, 1080, 1920),
                 new Size(172, 64), 12, left: true);
             Is(position == new Point(-1068, 1804), "portrait display to the left of the primary");
-            results.Add("PASS Display placement: portrait screen with negative coordinates.");
+            var work = new Rectangle(-1080, 0, 1080, 1880);
+            var bounds = new Rectangle(-1080, 0, 1080, 1920);
+            var offset = new PanelOffset(200, 1440);
+            Point Compact() => Dashboard.PanelLocation(work, bounds, new Size(310, 45), 15, true, offset, 120);
+            var compact = Compact();
+            var expanded = Dashboard.PanelLocation(work, bounds, new Size(355, 346), 15, true, offset, 120);
+            Is(compact == new Point(-830, 1800) && expanded == new Point(-830, 1534) && Compact() == compact,
+                "preserve a custom anchor when clamping the expanded view on a scaled portrait display");
+            results.Add("PASS Display placement: saved anchor survives expand/retract, scaled screen and negative coordinates.");
             File.WriteAllLines(reportPath, results);
             return 0;
         }
@@ -159,7 +168,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync();
-                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: inline device selection, cancel, speed, pause, strip, widget, resume, finish.");
+                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: connect, pause/resume, strip, widget, saved position, no Alt+Tab style, finish.");
                 exitCode = 0;
             }
             catch (Exception e)
@@ -210,4 +219,16 @@ internal static class SelfTest
     {
         if (!value) throw new InvalidOperationException(assertion);
     }
+
+    internal static void CheckTrayStyle(nint window)
+    {
+        const int toolWindow = 0x00000080;
+        const int appOrNoActivate = 0x00040000 | 0x08000000;
+        int style = GetWindowLong(window, -20); // GWL_EXSTYLE
+        Is((style & toolWindow) != 0 && (style & appOrNoActivate) == 0,
+            "tray window is hidden from Alt+Tab while retaining click focus");
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(nint window, int index);
 }
