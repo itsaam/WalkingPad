@@ -908,6 +908,8 @@ internal sealed partial class TrayController : ApplicationContext
 
         SetPin(PanelMode.Strip);
         if (dashboard.Mode != PanelMode.Strip || !dashboard.TopMost) throw new InvalidOperationException("Bandeau absent.");
+        if (dashboard.AccessibleDescription?.Contains("Temps actif restant") != true)
+            throw new InvalidOperationException("Le temps restant doit rester accessible dans le bandeau.");
         SelfTest.CheckTrayStyle(dashboard.Handle);
         var compactScreen = Screen.FromRectangle(dashboard.Bounds);
         var compactArea = compactScreen.WorkingArea;

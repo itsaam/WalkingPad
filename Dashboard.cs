@@ -20,6 +20,7 @@ internal sealed record UpdatePanel(string Repository, string Version, string Hin
 
 internal sealed partial class Dashboard : TrayForm
 {
+    private const int StripExpandX = 221;
     private static readonly Color Surface = Color.FromArgb(19, 19, 19);
     private static readonly Color Outline = Color.FromArgb(52, 52, 52);
     private static readonly Color Muted = Color.FromArgb(173, 173, 173);
@@ -184,8 +185,11 @@ internal sealed partial class Dashboard : TrayForm
         bool layoutChanged = !SelectionOpen || state?.Adjust != next.Adjust;
         state = next;
         if (picker is null && updatePanel is null && !SettingsOpen)
+        {
+            string remaining = next.GoalSecondsRemaining is long seconds ? $" Temps actif restant {FormatClock(seconds)}." : "";
             AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {SpeedUnits.Format(next.Speed, next.Unit)} {SpeedUnits.Label(next.Unit)}. " +
-                $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
+                $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.{remaining}";
+        }
         if (layoutChanged) LayoutButtons();
         Invalidate();
     }
@@ -231,7 +235,7 @@ internal sealed partial class Dashboard : TrayForm
         if (mode != PanelMode.Full)
         {
             foreach (var b in buttons.Values) b.Visible = false;
-            int x = mode == PanelMode.Strip ? 221 : 145;
+            int x = mode == PanelMode.Strip ? StripExpandX : 145;
             ActionAt("expand", "Ouvrir les commandes", "ChevronUp", x, 4, 24, 27, () => Expand?.Invoke());
             return;
         }
@@ -491,13 +495,33 @@ internal sealed partial class Dashboard : TrayForm
             Draw(g, distance, 81, 44, 11, Muted, 1);
             return;
         }
-        float end = Draw(g, steps, 11, 10, 12, Ink, 2);
-        end = Draw(g, " pas", end + 1, 12, 10, Muted);
+        const int start = 11, metricGap = 13, unitGap = 1;
+        const string stepUnit = " pas";
+        string speedUnit = " " + unit;
+        var transform = g.Save();
+        if (model.GoalSecondsRemaining is long seconds)
+        {
+            string time = FormatClock(seconds);
+            float timeWidth = MeasureText(g, time, 12, 2);
+            float timerRight = StripExpandX - 8;
+            float timerLeft = timerRight - Math.Max(timeWidth, seconds >= 3600 ? 50 : 36);
+            float separator = timerLeft - 7;
+            Draw(g, time, timerRight - timeWidth, 10, 12, Ink, 2);
+            Line(g, separator, 12, separator, 24);
+
+            float metricsEnd = start + 2 * (metricGap + unitGap) + MeasureText(g, steps, 12, 2) +
+                MeasureText(g, stepUnit, 10) + MeasureText(g, speed, 12, 2) + MeasureText(g, speedUnit, 10) +
+                MeasureText(g, distance, 12, 2);
+            g.ScaleTransform(Math.Min(1, (separator - 8) / metricsEnd), 1);
+        }
+        float end = Draw(g, steps, start, 10, 12, Ink, 2);
+        end = Draw(g, stepUnit, end + unitGap, 12, 10, Muted);
         Line(g, end + 6, 12, end + 6, 24);
-        end = Draw(g, speed, end + 13, 10, 12, Ink, 2);
-        end = Draw(g, " " + unit, end + 1, 12, 10, Muted);
+        end = Draw(g, speed, end + metricGap, 10, 12, Ink, 2);
+        end = Draw(g, speedUnit, end + unitGap, 12, 10, Muted);
         Line(g, end + 6, 12, end + 6, 24);
-        Draw(g, distance, end + 13, 10, 12, Ink, 2);
+        Draw(g, distance, end + metricGap, 10, 12, Ink, 2);
+        g.Restore(transform);
     }
 
     private static void Stat(Graphics g, string title, string value, float x, float y)
@@ -525,6 +549,9 @@ internal sealed partial class Dashboard : TrayForm
         g.DrawString(value, font, brush, x, y, StringFormat.GenericTypographic);
         return x + g.MeasureString(value, font, int.MaxValue, StringFormat.GenericTypographic).Width;
     }
+
+    private static float MeasureText(Graphics g, string value, int pixels, int weight = 0) =>
+        g.MeasureString(value, Art.Font(pixels, weight), int.MaxValue, StringFormat.GenericTypographic).Width;
 
     private static string Shorten(Graphics g, string value, float max, int pixels, int weight)
     {
