@@ -112,7 +112,7 @@ internal sealed partial class Dashboard : TrayForm
     public event Action? OpenUpdates, UpdateAction, CloseUpdates;
     internal event Action? PlacementChanged;
     public event Action<PadCandidate>? ChoosePad;
-    public event Action<int>? AdjustSpeed;
+    public event Action<Control>? SpeedMenu;
     public event Action<Control>? PinMenu;
     public PanelMode Mode => mode;
     internal string? TargetMonitor;
@@ -240,7 +240,7 @@ internal sealed partial class Dashboard : TrayForm
 
         if (updatePanel is not null)
         {
-            foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
+            foreach (string key in new[] { "expand", "pin", "speed", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
                 if (buttons.TryGetValue(key, out var item)) item.Visible = false;
             ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
             var action = ActionAt("updateAction", updatePanel.Action, null, 14, 232, 153, 33, () => UpdateAction?.Invoke());
@@ -274,10 +274,10 @@ internal sealed partial class Dashboard : TrayForm
         }
         else if (buttons.TryGetValue("updateBadge", out var hiddenBadge)) hiddenBadge.Visible = false;
         ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
-        var minus = ActionAt("minus", "Réduire la vitesse", "Minus", 215, 202, 28, 28, () => AdjustSpeed?.Invoke(-1));
-        var plus = ActionAt("plus", "Augmenter la vitesse", "Plus", 246, 202, 28, 28, () => AdjustSpeed?.Invoke(1));
-        minus.Bordered = plus.Bordered = true;
-        minus.Enabled = plus.Enabled = state?.Adjust == true;
+        var speedReadout = ActionAt("speed", "Vitesse annoncée par le tapis. Cliquer pour régler la consigne",
+            null, 138, 52, 132, 57, () => SpeedMenu?.Invoke(buttons["speed"]));
+        speedReadout.PaintContent = PaintSpeedReadout;
+        speedReadout.Enabled = state?.Adjust == true;
         string title = state?.Action ?? "Connecter";
         string? icon = title == "Pause" ? "PauseHeroiconsFine" : title is "Reprendre" or "Démarrer" ? "Play" : null;
         var primary = ActionAt("primary", title, icon, 14, 232, 153, 33, () => Primary?.Invoke());
@@ -292,7 +292,7 @@ internal sealed partial class Dashboard : TrayForm
     private void LayoutPickerButtons()
     {
         if (picker is null || mode != PanelMode.Full) return;
-        foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end", "updateBadge" })
+        foreach (string key in new[] { "expand", "pin", "speed", "primary", "end", "updateBadge" })
             if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
         var refresh = ActionAt("scanAgain", "Relancer la recherche Bluetooth", null, 169, 40, 100, 25, () => ScanAgain?.Invoke());
@@ -417,11 +417,7 @@ internal sealed partial class Dashboard : TrayForm
         Draw(g, Shorten(g, model.Name, updateAvailable ? 112 : 190, 14, 2), 14, 12, 14, Ink, 2);
         Draw(g, Shorten(g, model.Status, 190, 10, 0), 14, 31, 10, Muted);
         Draw(g, "Pas", 14, 58, 11, Muted);
-        Draw(g, "Vitesse réelle", 144, 58, 11, Muted);
         Draw(g, FormatSteps(model.Steps), 13, 72, 30, Ink, 2);
-        string speed = FormatSpeed(model.Speed);
-        float speedEnd = Draw(g, speed, 143, 72, 30, Ink, 2);
-        Draw(g, "km/h", speedEnd + 5, 89, 11, Muted);
         Line(g, 14, 113, 270, 113);
         var elapsed = (int)model.Time.TotalSeconds;
         string time = elapsed < 3600 ? $"{elapsed / 60:00}:{elapsed % 60:00}" :
@@ -434,6 +430,19 @@ internal sealed partial class Dashboard : TrayForm
             model.Kcal is int kcal ? $"{kcal:N0} kcal" : "–", 144, 163);
         string targetLabel = model.Action == "Reprendre" ? "Reprise à " : "Vitesse réglée · ";
         Draw(g, targetLabel + FormatSpeed(model.Target) + " km/h", 14, 210, 11, Muted, 1);
+    }
+
+    private void PaintSpeedReadout(Graphics g)
+    {
+        Draw(g, "Vitesse réelle", 6, 6, 11, Muted);
+        float speedEnd = Draw(g, FormatSpeed(state?.Speed), 5, 20, 30, Ink, 2);
+        Draw(g, "km/h", speedEnd + 5, 37, 11, Muted);
+        if (state?.Adjust != true) return;
+        var saved = g.Save();
+        g.TranslateTransform(125, 18);
+        g.RotateTransform(180);
+        g.DrawImage(Art.Image("ChevronUp"), new RectangleF(0, 0, 12, 12));
+        g.Restore(saved);
     }
 
     private static void PaintCompact(Graphics g, DisplayState model, bool widget)
@@ -520,6 +529,7 @@ internal sealed partial class Dashboard : TrayForm
         internal bool Bordered;
         internal bool Selected;
         internal float ScaleFactor = 1;
+        internal Action<Graphics>? PaintContent;
 
         public ActionButton()
         {
@@ -550,6 +560,11 @@ internal sealed partial class Dashboard : TrayForm
             {
                 using var pen = new Pen(Focused ? Muted : Outline);
                 g.DrawPath(pen, round);
+            }
+            if (PaintContent is { } paint)
+            {
+                paint(g);
+                return;
             }
             float glyphSize = Glyph == "PauseHeroiconsFine" ? 16 : Glyph is null ? 0 : 14;
             Font font = Art.Font(12, 2);

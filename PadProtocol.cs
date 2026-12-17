@@ -9,6 +9,8 @@ internal readonly record struct SpeedRange(int Min, int Max, int Step)
     // Speed is represented as hundredths of a kilometre per hour.
     public static readonly SpeedRange Classic = new(50, 600, 10);
 
+    public bool Accepts(int speed) => speed >= Min && speed <= Max && (speed - Min) % Step == 0;
+
     public int Fit(int speed)
     {
         int bounded = Math.Clamp(speed, Min, Max);
