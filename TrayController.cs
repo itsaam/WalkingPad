@@ -5,14 +5,15 @@ using Timer = System.Windows.Forms.Timer;
 
 namespace WalkingPad;
 
-internal sealed class TrayController : ApplicationContext
+internal sealed partial class TrayController : ApplicationContext
 {
     private readonly string root;
     private readonly Dashboard dashboard = new();
     private readonly Timer timer = new() { Interval = 125 };
     private readonly NotifyIcon tray;
-    private readonly ContextMenuStrip menu = new();
-    private readonly ContextMenuStrip pinMenu = new();
+    private readonly TrayMenu menu = new();
+    private readonly TrayMenu pinMenu = new();
+    private readonly TrayMenu monitors = new();
     private readonly bool demo;
     private Preferences preferences;
     private WalkSession session = new();
@@ -34,19 +35,28 @@ internal sealed class TrayController : ApplicationContext
         root = testRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             demo ? "WalkingPadController-Demo" : "WalkingPadController");
         preferences = Preferences.Load(root);
+        dashboard.TargetMonitor = preferences.Monitor;
         tray = new NotifyIcon { Icon = Art.TrayIcon, Text = "WalkingPad", Visible = true, ContextMenuStrip = menu };
         menu.Items.Add("Ouvrir les commandes", null, (_, _) => Open());
         menu.Items.Add("Choisir un tapis…", null, async (_, _) => await SelectPadAsync());
-        var pin = new ToolStripMenuItem("Affichage épinglé");
+        var pin = new ToolStripMenuItem("Affichage épinglé") { DropDown = new TrayMenu() };
         AddPinOptions(pin.DropDownItems);
+        pin.DropDownOpening += (_, _) => CheckPinOptions(pin.DropDownItems);
         menu.Items.Add(pin);
         AddPinOptions(pinMenu.Items);
+        pinMenu.Opening += (_, _) => CheckPinOptions(pinMenu.Items);
+        var screenItem = new ToolStripMenuItem("Envoyer vers un écran") { DropDown = monitors };
+        menu.Items.Add(screenItem);
+        menu.Opening += (_, _) => RefreshMonitors();
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
         menu.Items.Add("Réglages…", null, (_, _) => EditPreferences());
         menu.Items.Add("Ouvrir le dossier des séances", null, (_, _) => OpenSessions());
         menu.Items.Add("Enregistrer une séance interrompue…", null, async (_, _) => await SaveInterruptedAsync());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Mises à jour…", null, (_, _) => ShowUpdates());
         menu.Items.Add("Quitter", null, async (_, _) => await QuitAsync());
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) TogglePanel(); };
+        tray.BalloonTipClicked += (_, _) => ShowUpdates();
         dashboard.Primary += async () => await PrimaryAsync();
         dashboard.Finish += async () => await FinishAsync();
         dashboard.ClosePanel += HidePanel;
@@ -54,9 +64,14 @@ internal sealed class TrayController : ApplicationContext
         dashboard.ScanAgain += async () => await ScanPadsAsync();
         dashboard.ChoosePad += async choice => await ConnectAsync(choice);
         dashboard.CancelPicker += ClosePicker;
+        dashboard.OpenUpdates += ShowUpdates;
+        dashboard.UpdateAction += async () => await UpdateActionAsync();
+        dashboard.UpdateSettings += EditUpdateSettings;
+        dashboard.CloseUpdates += HideUpdates;
         dashboard.Escape += async () =>
         {
-            if (picker is not null) ClosePicker();
+            if (updatesVisible) HideUpdates();
+            else if (picker is not null) ClosePicker();
             else if (IsStarting || speed > 0)
                 await PrimaryAsync();
             else HidePanel();
@@ -116,6 +131,7 @@ internal sealed class TrayController : ApplicationContext
             Notice("Arrêt non confirmé : utilise la télécommande.");
         }
         if (now >= noticeUntil) notice = null;
+        TickUpdates(now);
         Draw(now);
     }
 
@@ -336,6 +352,7 @@ internal sealed class TrayController : ApplicationContext
 
     private void SetPicker(PadPicker? next)
     {
+        if (next is not null && updatesVisible) HideUpdates();
         picker = next;
         dashboard.UpdatePicker(next);
     }
@@ -505,6 +522,7 @@ internal sealed class TrayController : ApplicationContext
 
     private void HidePanel()
     {
+        HideUpdates();
         ClosePicker();
         if (preferences.Pinned is PanelMode pinned)
         {
@@ -516,9 +534,15 @@ internal sealed class TrayController : ApplicationContext
 
     private void AddPinOptions(ToolStripItemCollection items)
     {
-        items.Add("Épingler le bandeau", null, (_, _) => SetPin(PanelMode.Strip));
-        items.Add("Épingler le mini-widget", null, (_, _) => SetPin(PanelMode.Widget));
+        items.Add("Épingler le bandeau", null, (_, _) => SetPin(PanelMode.Strip)).Tag = PanelMode.Strip;
+        items.Add("Épingler le mini-widget", null, (_, _) => SetPin(PanelMode.Widget)).Tag = PanelMode.Widget;
         items.Add("Désépingler", null, (_, _) => SetPin(null));
+    }
+
+    private void CheckPinOptions(ToolStripItemCollection items)
+    {
+        foreach (ToolStripMenuItem item in items.OfType<ToolStripMenuItem>())
+            item.Checked = Equals(item.Tag, preferences.Pinned);
     }
 
     private void SetPin(PanelMode? mode)
@@ -527,6 +551,41 @@ internal sealed class TrayController : ApplicationContext
         SavePreferences();
         if (mode is not null || dashboard.Mode != PanelMode.Full) HidePanel();
         else Draw(DateTimeOffset.UtcNow);
+    }
+
+    private void RefreshMonitors()
+    {
+        while (monitors.Items.Count > 0) monitors.Items[0].Dispose();
+        var screens = Screen.AllScreens.OrderByDescending(s => s.Primary)
+            .ThenBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y).ToArray();
+        for (int i = 0; i < screens.Length; i++)
+        {
+            var screen = screens[i];
+            string orientation = screen.Bounds.Height > screen.Bounds.Width ? " · vertical" : "";
+            string label = screen.Primary ? "Écran principal" : $"Écran {i + 1}{orientation}";
+            var item = new ToolStripMenuItem($"{label} · {screen.Bounds.Width} × {screen.Bounds.Height}")
+            {
+                Checked = screen.DeviceName == preferences.Monitor
+            };
+            item.Click += (_, _) =>
+            {
+                preferences = preferences with { Monitor = screen.DeviceName };
+                dashboard.TargetMonitor = screen.DeviceName;
+                SavePreferences();
+                if (!dashboard.Visible) Open();
+                else dashboard.SetMode(dashboard.Mode, reposition: true);
+            };
+            monitors.Items.Add(item);
+        }
+    }
+
+    private void ScreensChanged(object? sender, EventArgs e)
+    {
+        if (dashboard.IsHandleCreated && !dashboard.IsDisposed)
+            dashboard.BeginInvoke(() =>
+            {
+                if (dashboard.Visible) dashboard.SetMode(dashboard.Mode, reposition: true);
+            });
     }
 
     private void EditPreferences()
@@ -601,6 +660,8 @@ internal sealed class TrayController : ApplicationContext
             return;
         }
         exiting = true;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= ScreensChanged;
+        updatesLifetime.Cancel();
         scanCancellation?.Cancel();
         timer.Stop();
         movement?.Cancel();
@@ -617,6 +678,28 @@ internal sealed class TrayController : ApplicationContext
 
     internal async Task SimulateUiAsync()
     {
+        menu.Show(dashboard, new Point(5, 6));
+        if (menu.Items.Count == 0 || !menu.Visible || !SystemInformation.HighContrast &&
+            (menu.Region is null || menu.Region.IsVisible(0, 0) || !menu.Region.IsVisible(14, 14)))
+            throw new InvalidOperationException("Menu contextuel WalkingPad invalide.");
+        menu.Items[0].Select();
+        using (var preview = new Bitmap(menu.Width, menu.Height))
+        {
+            menu.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+            Directory.CreateDirectory(root);
+            preview.Save(Path.Combine(root, "menu.png"));
+        }
+        menu.Close();
+        var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
+        if (secondary is not null)
+        {
+            RefreshMonitors();
+            var choice = monitors.Items.OfType<ToolStripMenuItem>().Skip(1).First();
+            choice.PerformClick();
+            if (preferences.Monitor != secondary.DeviceName ||
+                dashboard.Left < secondary.WorkingArea.Left || dashboard.Right > secondary.WorkingArea.Right)
+                throw new InvalidOperationException("Le panneau n’a pas rejoint l’écran secondaire.");
+        }
         await SelectPadAsync();
         if (picker?.Results.Count != 1 || dashboard.Controls["devices"] is not ListBox { Visible: true })
             throw new InvalidOperationException("La sélection Bluetooth doit apparaître dans le panneau.");
@@ -679,7 +762,8 @@ internal sealed class TrayController : ApplicationContext
         }
     }
 
-    private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling)
+    private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling,
+        string? Monitor = null, string? Repository = null)
     {
         public static Preferences Load(string root)
         {
@@ -688,7 +772,8 @@ internal sealed class TrayController : ApplicationContext
                 var p = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(Path.Combine(root, "settings.json")));
                 if (p is not null)
                     return new(p.Pinned is PanelMode.Strip or PanelMode.Widget ? p.Pinned : null,
-                        p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null);
+                        p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null,
+                        p.Monitor, p.Repository is null ? null : GitHubUpdates.NormalizeRepository(p.Repository) ?? "");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             return new(null, null, null);

@@ -13,6 +13,7 @@ internal sealed record DisplayState(
     bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned);
 
 internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
+internal sealed record UpdatePanel(string Repository, string Version, string Hint, string Action, bool Enabled);
 
 internal sealed class Dashboard : Form
 {
@@ -32,6 +33,8 @@ internal sealed class Dashboard : Form
     };
     private DisplayState? state;
     private PadPicker? picker;
+    private UpdatePanel? updatePanel;
+    private bool updateAvailable;
     private PanelMode mode;
     private Point? dragStart;
     private Point originalLocation;
@@ -58,7 +61,7 @@ internal sealed class Dashboard : Form
         };
         KeyPreview = true;
         SetMode(PanelMode.Full, reposition: false);
-        DpiChanged += (_, _) => SetMode(mode, reposition: false);
+        DpiChanged += (_, _) => SetMode(mode, reposition: TargetMonitor is not null);
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Escape?.Invoke(); }
@@ -90,10 +93,22 @@ internal sealed class Dashboard : Form
 
     public event Action? Primary, Finish, ClosePanel, Expand, Escape;
     public event Action? ScanAgain, CancelPicker;
+    public event Action? OpenUpdates, UpdateAction, UpdateSettings, CloseUpdates;
     public event Action<PadCandidate>? ChoosePad;
     public event Action<int>? AdjustSpeed;
     public event Action<Control>? PinMenu;
     public PanelMode Mode => mode;
+    internal string? TargetMonitor;
+
+    internal void UpdateRelease(UpdatePanel? state, bool available)
+    {
+        if (updatePanel == state && updateAvailable == available) return;
+        updatePanel = state;
+        updateAvailable = available;
+        if (state is not null) AccessibleDescription = state.Hint;
+        LayoutButtons();
+        Invalidate();
+    }
 
     public void SetMode(PanelMode value, bool reposition)
     {
@@ -103,11 +118,10 @@ internal sealed class Dashboard : Form
         ClientSize = new(Px(w), Px(h));
         if (reposition)
         {
-            Screen screen = Screen.FromPoint(Cursor.Position);
-            Rectangle work = screen.WorkingArea;
-            int margin = Px(12);
-            int y = work.Top > screen.Bounds.Top ? work.Top + margin : work.Bottom - Height - margin;
-            Location = new(work.Right - Width - margin, y);
+            Screen? preferred = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == TargetMonitor);
+            Screen screen = preferred ?? (TargetMonitor is not null ? Screen.PrimaryScreen : null) ?? Screen.FromPoint(Cursor.Position);
+            Location = PanelLocation(screen.WorkingArea, screen.Bounds, Size, Px(12),
+                left: preferred is { Primary: false });
         }
         using var rounded = Rounded(new RectangleF(0, 0, ClientSize.Width, ClientSize.Height), Px(mode == PanelMode.Full ? 12 : 9));
         var old = Region;
@@ -115,6 +129,14 @@ internal sealed class Dashboard : Form
         old?.Dispose();
         LayoutButtons();
         Invalidate();
+    }
+
+    internal static Point PanelLocation(Rectangle work, Rectangle bounds, Size panel, int margin, bool left)
+    {
+        int x = left ? work.Left + margin : work.Right - panel.Width - margin;
+        int y = work.Top > bounds.Top ? work.Top + margin : work.Bottom - panel.Height - margin;
+        return new(Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - panel.Width)),
+            Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - panel.Height)));
     }
 
     public void UpdateState(DisplayState next)
@@ -169,6 +191,26 @@ internal sealed class Dashboard : Form
             return;
         }
 
+        if (updatePanel is not null)
+        {
+            foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
+                if (buttons.TryGetValue(key, out var item)) item.Visible = false;
+            ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
+            var settings = ActionAt("updateSettings", "Configurer le dépôt GitHub", null, 183, 41, 87, 30, () => UpdateSettings?.Invoke());
+            settings.Caption = "Réglages";
+            settings.Bordered = true;
+            settings.Enabled = updatePanel.Action is not ("Téléchargement…" or "Vérification…");
+            var action = ActionAt("updateAction", updatePanel.Action, null, 14, 232, 153, 33, () => UpdateAction?.Invoke());
+            action.Caption = updatePanel.Action;
+            action.Primary = true;
+            action.Enabled = updatePanel.Enabled;
+            var back = ActionAt("backUpdates", "Retour au panneau", null, 176, 232, 94, 33, () => CloseUpdates?.Invoke());
+            back.Caption = "Retour";
+            return;
+        }
+
+        foreach (string key in new[] { "updateAction", "backUpdates", "updateSettings" })
+            if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         if (picker is not null)
         {
             LayoutPickerButtons();
@@ -181,6 +223,13 @@ internal sealed class Dashboard : Form
         var pin = ActionAt("pin", state?.Pinned == true ? "Affichage épinglé" : "Options d’épinglage",
             "Pin", 215, 10, 28, 28, () => PinMenu?.Invoke(buttons["pin"]));
         pin.Selected = state?.Pinned == true;
+        if (updateAvailable)
+        {
+            var badge = ActionAt("updateBadge", "Afficher la mise à jour disponible", null, 132, 10, 78, 28, () => OpenUpdates?.Invoke());
+            badge.Caption = "Mise à jour";
+            badge.Bordered = true;
+        }
+        else if (buttons.TryGetValue("updateBadge", out var hiddenBadge)) hiddenBadge.Visible = false;
         ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
         var minus = ActionAt("minus", "Réduire la vitesse", "Minus", 215, 202, 28, 28, () => AdjustSpeed?.Invoke(-1));
         var plus = ActionAt("plus", "Augmenter la vitesse", "Plus", 246, 202, 28, 28, () => AdjustSpeed?.Invoke(1));
@@ -200,7 +249,7 @@ internal sealed class Dashboard : Form
     private void LayoutPickerButtons()
     {
         if (picker is null || mode != PanelMode.Full) return;
-        foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end" })
+        foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end", "updateBadge" })
             if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
         var refresh = ActionAt("scanAgain", "Relancer la recherche Bluetooth", null, 169, 40, 100, 25, () => ScanAgain?.Invoke());
@@ -277,13 +326,24 @@ internal sealed class Dashboard : Form
         using var rounded = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), mode == PanelMode.Full ? 12 : 9);
         using var stroke = new Pen(Outline);
         g.DrawPath(stroke, rounded);
+        if (mode == PanelMode.Full && updatePanel is { } updates)
+        {
+            Draw(g, "Mises à jour", 14, 12, 14, Ink, 2);
+            Draw(g, "WalkingPad " + updates.Version, 14, 31, 10, Muted);
+            Draw(g, "Dépôt GitHub", 14, 48, 10, Muted);
+            Draw(g, Shorten(g, updates.Repository, 160, 12, 2), 14, 63, 12, Ink, 2);
+            Line(g, 14, 92, 270, 92);
+            using var brush = new SolidBrush(Ink);
+            g.DrawString(updates.Hint, Art.Font(12, 0), brush, new RectangleF(14, 111, 256, 91));
+            return;
+        }
         if (mode == PanelMode.Full && picker is { } selection)
         {
             PaintPicker(g, selection);
             return;
         }
         if (state is not { } model) return;
-        if (mode == PanelMode.Full) PaintFull(g, model);
+        if (mode == PanelMode.Full) PaintFull(g, model, updateAvailable);
         else PaintCompact(g, model, mode == PanelMode.Widget);
     }
 
@@ -304,9 +364,9 @@ internal sealed class Dashboard : Form
         g.DrawString(selection.Hint, Art.Font(10, 0), fontColor, new RectangleF(14, 190, 256, 39));
     }
 
-    private static void PaintFull(Graphics g, DisplayState model)
+    private static void PaintFull(Graphics g, DisplayState model, bool updateAvailable)
     {
-        Draw(g, Shorten(g, model.Name, 190, 14, 2), 14, 12, 14, Ink, 2);
+        Draw(g, Shorten(g, model.Name, updateAvailable ? 112 : 190, 14, 2), 14, 12, 14, Ink, 2);
         Draw(g, Shorten(g, model.Status, 190, 10, 0), 14, 31, 10, Muted);
         Draw(g, "Pas", 14, 58, 11, Muted);
         Draw(g, "Vitesse réelle", 144, 58, 11, Muted);
@@ -385,7 +445,7 @@ internal sealed class Dashboard : Form
         return value;
     }
 
-    private static GraphicsPath Rounded(RectangleF r, float radius)
+    internal static GraphicsPath Rounded(RectangleF r, float radius)
     {
         var path = new GraphicsPath();
         float d = radius * 2;

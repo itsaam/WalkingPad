@@ -23,7 +23,17 @@ internal static class Program
             MessageBox.Show("WalkingPad est déjà ouvert dans la zone de notification.", "WalkingPad");
             return 0;
         }
-        Application.Run(new TrayController(demo));
+        using var controller = new TrayController(demo);
+        Application.Run(controller);
+        if (controller.InstallerToLaunch is { } installer)
+        {
+            try { MsiPackage.Launch(installer); }
+            catch (Exception e)
+            {
+                MessageBox.Show($"L’assistant MSI n’a pas pu démarrer.\n\n{installer}\n\n{e.Message}", "Mise à jour WalkingPad");
+                return 1;
+            }
+        }
         return 0;
     }
 }

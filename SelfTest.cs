@@ -1,4 +1,6 @@
 using System.Drawing.Imaging;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace WalkingPad;
 
@@ -17,6 +19,12 @@ internal static class SelfTest
             results.Add("PASS Session: pause, external speed update, reset, old packet, reconnect, idempotent export.");
             CheckDemoAsync().GetAwaiter().GetResult();
             results.Add("PASS Simulation: start, speed update, and measured zero after stop.");
+            CheckUpdateAsync().GetAwaiter().GetResult();
+            results.Add("PASS Updates: stable newer version, exact MSI asset, CDN allowlist, hash and size verification.");
+            var position = Dashboard.PanelLocation(new(-1080, 0, 1080, 1880), new(-1080, 0, 1080, 1920),
+                new Size(172, 64), 12, left: true);
+            Is(position == new Point(-1068, 1804), "portrait display to the left of the primary");
+            results.Add("PASS Display placement: portrait screen with negative coordinates.");
             File.WriteAllLines(reportPath, results);
             return 0;
         }
@@ -108,6 +116,35 @@ internal static class SelfTest
         Is(pad.TryRead(out var b) && b.Sample.Speed == 150, "demo speed");
         await pad.StopAsync(true);
         Is(pad.TryRead(out var c) && c.Sample.Speed == 0, "demo stop");
+    }
+
+    private static async Task CheckUpdateAsync()
+    {
+        var file = new byte[] { 13, 27, 35, 40 };
+        string digest = Convert.ToHexString(SHA256.HashData(file));
+        using var release = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            draft = false, prerelease = false, tag_name = "v0.1.2",
+            assets = new[] { new { name = GitHubUpdates.AssetName, state = "uploaded", id = 12L, size = 4, digest = "sha256:" + digest } }
+        }));
+        var available = GitHubUpdates.ReadRelease(release.RootElement, "itsaam/WalkingPad", new Version(0, 1, 1));
+        Is(available is { AssetId: 12, Size: 4 } && available.Version == new Version(0, 1, 2), "recognize update");
+        Is(GitHubUpdates.ReadRelease(release.RootElement, "itsaam/WalkingPad", new Version(0, 1, 2, 0)) is null,
+            "do not offer installed release");
+        Is(GitHubUpdates.NormalizeRepository("https://github.com/itsaam/WalkingPad") == "itsaam/WalkingPad" &&
+            GitHubUpdates.NormalizeRepository("https://github.com.example.com/itsaam/WalkingPad") is null &&
+            GitHubUpdates.IsAssetRedirect(new Uri("https://release-assets.githubusercontent.com/private/package")) &&
+            !GitHubUpdates.IsAssetRedirect(new Uri("https://attacker.example/file")), "reject unexpected origins");
+        using var destination = new MemoryStream();
+        await GitHubUpdates.CopyVerifiedAsync(new MemoryStream(file), destination, file.Length, digest, CancellationToken.None);
+        Is(destination.ToArray().SequenceEqual(file), "verified bytes");
+        try
+        {
+            await GitHubUpdates.CopyVerifiedAsync(new MemoryStream(file), Stream.Null, file.Length,
+                new string('0', 64), CancellationToken.None);
+            throw new InvalidOperationException("Bad digest was accepted.");
+        }
+        catch (InvalidDataException) { }
     }
 
     public static int RunUi(string reportPath)
