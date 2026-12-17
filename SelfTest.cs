@@ -22,6 +22,8 @@ internal static class SelfTest
             results.Add("PASS Simulation: start, speed update, and measured zero after stop.");
             CheckUpdateAsync().GetAwaiter().GetResult();
             results.Add("PASS Updates: stable newer version, exact MSI asset, CDN allowlist, hash and size verification.");
+            CheckAppleHealthExportAsync().GetAwaiter().GetResult();
+            results.Add("PASS Apple Health file export: opt-in boundary, exact steps and time, no repeat export, disconnected folder recovery.");
             var position = Dashboard.PanelLocation(new(-1080, 0, 1080, 1880), new(-1080, 0, 1080, 1920),
                 new Size(172, 64), 12, left: true);
             Is(position == new Point(-1068, 1804), "portrait display to the left of the primary");
@@ -154,6 +156,55 @@ internal static class SelfTest
             throw new InvalidOperationException("Bad digest was accepted.");
         }
         catch (InvalidDataException) { }
+    }
+
+    private static async Task CheckAppleHealthExportAsync()
+    {
+        string temporaryRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        string scratch = Path.GetFullPath(Path.Combine(temporaryRoot, "WalkingPad-health-" + Guid.NewGuid().ToString("N")));
+        string sessions = Path.Combine(scratch, "sessions");
+        string receipts = Path.Combine(scratch, "receipts");
+        var consent = new HealthExportOptions(Path.Combine(scratch, "iCloudDrive"), DateTimeOffset.UtcNow.AddMinutes(-1));
+        Directory.CreateDirectory(sessions);
+        try
+        {
+            var oldId = Guid.NewGuid();
+            await File.WriteAllTextAsync(Path.Combine(sessions, $"{oldId:N}.json"), JsonSerializer.Serialize(new
+            {
+                id = oldId, startedAt = consent.EnabledAt.AddMinutes(-10), endedAt = consent.EnabledAt.AddMinutes(-5),
+                activeSeconds = 120, steps = 600, distanceMetres = 360
+            }));
+
+            var currentId = Guid.NewGuid();
+            await File.WriteAllTextAsync(Path.Combine(sessions, $"{currentId:N}.json"), JsonSerializer.Serialize(new
+            {
+                id = currentId, device = "Private example", startedAt = consent.EnabledAt,
+                endedAt = consent.EnabledAt.AddSeconds(50), activeSeconds = 30, steps = 90, distanceMetres = 50
+            }));
+            try
+            {
+                await AppleHealthExport.SendAsync(sessions, receipts, consent, CancellationToken.None);
+                throw new InvalidOperationException("The export should wait for a missing iCloud root.");
+            }
+            catch (DirectoryNotFoundException) { }
+            Is(!Directory.Exists(consent.DriveFolder), "missing cloud root is not recreated");
+            Directory.CreateDirectory(consent.DriveFolder);
+            Is(await AppleHealthExport.SendAsync(sessions, receipts, consent, CancellationToken.None) == 1, "new session retries successfully");
+            string path = Directory.GetFiles(consent.Inbox, "*.json").Single();
+            using var exported = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+            var data = exported.RootElement;
+            Is(data.GetProperty("steps").GetInt32() == 90 && data.GetProperty("durationMinutes").GetDecimal() == .5m &&
+                data.GetProperty("distanceKm").GetDecimal() == .05m && !data.TryGetProperty("device", out _),
+                "carry only the expected Apple Health session metrics");
+            File.Delete(path); // The iPhone may consume the file.
+            Is(await AppleHealthExport.SendAsync(sessions, receipts, consent, CancellationToken.None) == 0,
+                "consumed sessions are never queued twice and older sessions stay local");
+        }
+        finally
+        {
+            if (Path.GetDirectoryName(scratch) == temporaryRoot)
+                Directory.Delete(scratch, recursive: true);
+        }
     }
 
     public static int RunUi(string reportPath)

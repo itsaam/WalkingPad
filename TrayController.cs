@@ -53,6 +53,7 @@ internal sealed partial class TrayController : ApplicationContext
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
         menu.Items.Add("Réglages du tapis…", null, (_, _) => OpenPadPreferences());
         menu.Items.Add("Ouvrir le dossier des séances", null, (_, _) => OpenSessions());
+        AddAppleHealthMenu();
         menu.Items.Add("Enregistrer une séance interrompue…", null, async (_, _) => await SaveInterruptedAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Mises à jour…", null, (_, _) => ShowUpdates());
@@ -135,6 +136,7 @@ internal sealed partial class TrayController : ApplicationContext
         }
         if (now >= noticeUntil) notice = null;
         TickUpdates(now);
+        TickHealthExport(now);
         Draw(now);
     }
 
@@ -320,6 +322,7 @@ internal sealed partial class TrayController : ApplicationContext
             await session.SaveAsync(SessionDirectory, current.Name, current.Family, preferences.Weight);
             session = new WalkSession();
             Notice("Séance enregistrée sur ce PC.");
+            nextHealthExport = DateTimeOffset.UtcNow;
         }
         catch (Exception e) { ShowMessage(e.Message, "Séance à enregistrer", MessageBoxIcon.Warning); }
         finally { finishing = false; }
@@ -686,6 +689,7 @@ internal sealed partial class TrayController : ApplicationContext
             return;
         }
         exiting = true;
+        healthExport?.Cancel();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= ScreensChanged;
         updatesLifetime.Cancel();
         scanCancellation?.Cancel();
@@ -820,7 +824,7 @@ internal sealed partial class TrayController : ApplicationContext
     }
 
     private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling,
-        string? Monitor = null, PanelOffset? Offset = null)
+        string? Monitor = null, PanelOffset? Offset = null, HealthExportOptions? HealthExport = null)
     {
         public static Preferences Load(string root)
         {
@@ -831,7 +835,9 @@ internal sealed partial class TrayController : ApplicationContext
                     return new(p.Pinned is PanelMode.Strip or PanelMode.Widget ? p.Pinned : null,
                         p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null,
                         p.Monitor,
-                        p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null);
+                        p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null,
+                        p.HealthExport is { DriveFolder: { Length: > 0 } directory } health &&
+                        health.EnabledAt != default && Path.IsPathFullyQualified(directory) ? health : null);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             return new(null, null, null);
