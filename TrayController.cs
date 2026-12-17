@@ -61,6 +61,7 @@ internal sealed partial class TrayController : ApplicationContext
         tray.BalloonTipClicked += (_, _) => ShowUpdates();
         dashboard.Primary += async () => await PrimaryAsync();
         dashboard.Finish += async () => await FinishAsync();
+        dashboard.AdjustSpeed += async direction => await ChangeSpeedAsync(direction);
         dashboard.ClosePanel += HidePanel;
         dashboard.Expand += Open;
         dashboard.ScanAgain += async () => await ScanPadsAsync();
@@ -760,6 +761,10 @@ internal sealed partial class TrayController : ApplicationContext
         if (pad is not DemoPad simulated) throw new InvalidOperationException("Simulation absente.");
         await simulated.SetSpeedAsync(150, CancellationToken.None);
         await WaitFor(() => speed == 150 && session.Steps > 0, "separate live speed");
+        Click("plus");
+        await WaitFor(() => speed == 160 && target == 160 && !speedBusy, "plus sends a speed command");
+        Click("minus");
+        await WaitFor(() => speed == 150 && target == 150 && !speedBusy, "minus sends a speed command");
         Click("primary");
         await WaitFor(() => speed == 0 && stopRequestedAt is null, "confirmed pause");
         var savedSteps = session.Steps;
