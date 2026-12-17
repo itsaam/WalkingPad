@@ -168,7 +168,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync();
-                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: inline settings, validation, connect, pause/resume, saved position, tray style, finish.");
+                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: settings, connect, plus/minus commands, pause/resume, saved position, tray style, finish.");
                 exitCode = 0;
             }
             catch (Exception e)
