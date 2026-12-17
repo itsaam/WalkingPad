@@ -234,6 +234,15 @@ internal static class SelfTest
             Goal = "10 min", GoalSecondsRemaining = 497
         });
         Save(PanelMode.Strip, "bandeau", now);
+        Save(PanelMode.Strip, "bandeau-objectif", now with
+        {
+            Time = TimeSpan.FromSeconds(411), Steps = 598, Speed = 280, Target = 280, Metres = 320, Kcal = 16,
+            Goal = "10 min", GoalSecondsRemaining = 189
+        });
+        Save(PanelMode.Strip, "bandeau-objectif-long", now with
+        {
+            Steps = 12345, Speed = 450, Metres = 12500, Goal = "4 h", GoalSecondsRemaining = 4920
+        });
         Save(PanelMode.Widget, "mini-widget", now);
         PadCandidate[] devices =
         [
