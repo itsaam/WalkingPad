@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <Version>0.1.2</Version>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>Assets/walkingpad.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets/*.png" Exclude="Assets/walkingpad.png" />
+    <EmbeddedResource Include="Assets/*.ttf" />
+    <EmbeddedResource Include="Assets/*.ico" />
+    <EmbeddedResource Include="Assets/*-LICENSE.txt" />
+  </ItemGroup>
+
+</Project>

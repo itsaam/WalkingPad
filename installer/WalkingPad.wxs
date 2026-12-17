@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="WalkingPad" Manufacturer="WalkingPad Desktop" Language="1036" Codepage="1252"
+           Version="$(var.Version)" ProductCode="$(var.ProductCode)"
+           UpgradeCode="1A7C861A-3B6C-4BFC-9C3F-AD080D311176" Scope="perUser">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="Une version plus récente de [ProductName] est déjà installée." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="mszip" />
+    <Icon Id="WalkingPadIcon" SourceFile="$(var.AssetsDir)\walkingpad.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WalkingPadIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="WalkingPad">
+          <Component Id="Application" Guid="01A28449-2E0A-73F1-9B3C-07A899FA8C47">
+            <File Id="WalkingPadExe" Source="$(var.PublishDir)\WalkingPad.exe" />
+            <Shortcut Id="LaunchWalkingPad" Directory="ProgramMenuFolder" Name="WalkingPad"
+                      Target="[#WalkingPadExe]" WorkingDirectory="INSTALLFOLDER"
+                      Icon="WalkingPadIcon" IconIndex="0" />
+            <RegistryValue Root="HKCU" Key="Software\WalkingPad\Installer" Name="Application"
+                           Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="LocalPrograms" On="uninstall" />
+          </Component>
+          <Directory Id="LicencesFolder" Name="Licences">
+            <Component Id="Licences" Guid="01A28449-2E0F-71D7-B276-0E8F17A98205">
+              <File Source="$(var.AssetsDir)\Inter-LICENSE.txt" />
+              <File Source="$(var.AssetsDir)\Heroicons-LICENSE.txt" />
+              <File Source="$(var.AssetsDir)\Lucide-LICENSE.txt" />
+              <RegistryValue Root="HKCU" Key="Software\WalkingPad\Installer" Name="Licences"
+                             Type="integer" Value="1" KeyPath="yes" />
+              <RemoveFolder Id="RemoveLicencesFolder" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="WalkingPadFeature" Title="WalkingPad">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="Licences" />
+    </Feature>
+
+    <UI Id="WalkingPadWizard">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg"
+               Condition="NOT Installed OR PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg"
+               Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Package>
+</Wix>
