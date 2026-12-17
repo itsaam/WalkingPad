@@ -1,6 +1,6 @@
 namespace WalkingPad;
 
-internal sealed class UpdateSettingsDialog : Form
+internal sealed class UpdateSettingsDialog : TrayForm
 {
     private readonly TextBox repository = new() { Dock = DockStyle.Fill, MaxLength = 180, AccessibleName = "Dépôt GitHub" };
     private readonly TextBox token = new() { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 280, AccessibleName = "Jeton GitHub" };
