@@ -1,6 +1,6 @@
 namespace WalkingPad;
 
-internal sealed class DemoPad : IPad
+internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
 {
     private readonly Queue<PadReading> readings = new();
     private int speed;
@@ -9,7 +9,7 @@ internal sealed class DemoPad : IPad
     private int seconds;
 
     public string Name => "WalkingPad P1 · Simulation";
-    public PadFamily Family => PadFamily.Classic;
+    public PadFamily Family => family;
     public SpeedRange? Limits => SpeedRange.Classic;
     public bool CanMove => true;
     public bool CanStop => true;

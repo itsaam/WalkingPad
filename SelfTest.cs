@@ -159,7 +159,12 @@ internal static class SelfTest
     public static int RunUi(string reportPath)
     {
         string directory = Path.Combine(Path.GetDirectoryName(reportPath)!, "simulation");
-        using var controller = new TrayController(demo: true, directory);
+        int checks = 0;
+        using var controller = new TrayController(demo: true, directory, _ =>
+        {
+            checks++;
+            return Task.FromResult<WalkingPadRelease?>(null);
+        });
         int exitCode = 1;
         EventHandler? onIdle = null;
         onIdle = async (_, _) =>
@@ -167,8 +172,8 @@ internal static class SelfTest
             Application.Idle -= onIdle;
             try
             {
-                await controller.SimulateUiAsync();
-                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: settings, connect, plus/minus commands, pause/resume, saved position, tray style, finish.");
+                await controller.SimulateUiAsync(() => checks);
+                File.WriteAllText(reportPath, "PASS Real WinForms controls: repeated update checks, Classic start without app countdown, stopped preset, live preset/custom speed, pause/resume, saved position and finish.");
                 exitCode = 0;
             }
             catch (Exception e)

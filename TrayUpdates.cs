@@ -4,6 +4,7 @@ internal sealed partial class TrayController
 {
     private const string Repository = "itsaam/WalkingPad";
     private static readonly Version currentVersion = typeof(TrayController).Assembly.GetName().Version!;
+    private readonly Func<CancellationToken, Task<WalkingPadRelease?>>? updateQuery;
     private readonly CancellationTokenSource updatesLifetime = new();
     private DateTimeOffset nextUpdateCheck = DateTimeOffset.UtcNow.AddSeconds(5);
     private WalkingPadRelease? update;
@@ -14,20 +15,20 @@ internal sealed partial class TrayController
 
     private void TickUpdates(DateTimeOffset now)
     {
-        if (!demo && !checkingUpdate && !downloadingUpdate && now >= nextUpdateCheck)
+        if (updateQuery is not null && !demo && !checkingUpdate && !downloadingUpdate && now >= nextUpdateCheck)
             _ = CheckUpdatesAsync();
     }
 
-    private void ShowUpdates()
+    private void ShowUpdates(bool checkNow = false)
     {
         if (connectBusy) return;
         ClosePicker();
         dashboard.ClosePadSettings();
         updatesVisible = true;
+        if (checkNow || update is null && updateMessage is null)
+            _ = CheckUpdatesAsync();
         Open();
         RefreshUpdates();
-        if (update is null && updateMessage is null && !demo)
-            _ = CheckUpdatesAsync();
     }
 
     private void HideUpdates()
@@ -52,14 +53,14 @@ internal sealed partial class TrayController
 
     private async Task CheckUpdatesAsync()
     {
-        if (checkingUpdate || downloadingUpdate || demo) return;
+        if (checkingUpdate || downloadingUpdate || updateQuery is null) return;
         checkingUpdate = true;
         nextUpdateCheck = DateTimeOffset.UtcNow.AddHours(4);
         updateMessage = "Recherche d’une nouvelle release GitHub…";
         RefreshUpdates();
         try
         {
-            update = await GitHubUpdates.CheckAsync(Repository, currentVersion, updatesLifetime.Token);
+            update = await updateQuery(updatesLifetime.Token);
             if (exiting) return;
             updateMessage = update is { } release
                 ? $"WalkingPad {release.Version} est disponible. Installer ouvre l’assistant de mise à jour."

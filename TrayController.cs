@@ -29,9 +29,10 @@ internal sealed partial class TrayController : ApplicationContext
     private string? notice;
     private DateTimeOffset? noticeUntil;
 
-    public TrayController(bool demo, string? testRoot = null)
+    public TrayController(bool demo, string? testRoot = null, Func<CancellationToken, Task<WalkingPadRelease?>>? updateQuery = null)
     {
         this.demo = demo;
+        this.updateQuery = updateQuery ?? (demo ? null : token => GitHubUpdates.CheckAsync(Repository, currentVersion, token));
         root = testRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             demo ? "WalkingPadController-Demo" : "WalkingPadController");
         preferences = Preferences.Load(root);
@@ -55,19 +56,19 @@ internal sealed partial class TrayController : ApplicationContext
         menu.Items.Add("Ouvrir le dossier des séances", null, (_, _) => OpenSessions());
         menu.Items.Add("Enregistrer une séance interrompue…", null, async (_, _) => await SaveInterruptedAsync());
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Mises à jour…", null, (_, _) => ShowUpdates());
+        menu.Items.Add("Rechercher les mises à jour…", null, (_, _) => ShowUpdates(checkNow: true));
         menu.Items.Add("Quitter", null, async (_, _) => await QuitAsync());
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) TogglePanel(); };
         tray.BalloonTipClicked += (_, _) => ShowUpdates();
         dashboard.Primary += async () => await PrimaryAsync();
         dashboard.Finish += async () => await FinishAsync();
-        dashboard.AdjustSpeed += async direction => await ChangeSpeedAsync(direction);
+        dashboard.SpeedMenu += OpenSpeedMenu;
         dashboard.ClosePanel += HidePanel;
         dashboard.Expand += Open;
         dashboard.ScanAgain += async () => await ScanPadsAsync();
         dashboard.ChoosePad += async choice => await ConnectAsync(choice);
         dashboard.CancelPicker += ClosePicker;
-        dashboard.OpenUpdates += ShowUpdates;
+        dashboard.OpenUpdates += () => ShowUpdates();
         dashboard.UpdateAction += async () => await UpdateActionAsync();
         dashboard.SaveSettings += SavePadPreferences;
         dashboard.CloseUpdates += HideUpdates;
@@ -221,9 +222,14 @@ internal sealed partial class TrayController : ApplicationContext
         {
             movement?.Dispose();
             movement = new CancellationTokenSource();
-            countdownTo = DateTimeOffset.UtcNow.AddSeconds(3);
             Notice(null);
-            Draw(DateTimeOffset.UtcNow);
+            if (pad?.Family == PadFamily.Classic)
+                await IssueStartAsync(movement.Token);
+            else
+            {
+                countdownTo = DateTimeOffset.UtcNow.AddSeconds(3);
+                Draw(DateTimeOffset.UtcNow);
+            }
         }
     }
 
@@ -278,16 +284,17 @@ internal sealed partial class TrayController : ApplicationContext
         finally { stopBusy = false; }
     }
 
-    private async Task ChangeSpeedAsync(int direction)
+    private bool CanSetSpeed => pad is { CanMove: true, Limits: not null } &&
+        HasFreshSpeed && !speedBusy && !IsStarting && !stopBusy && stopRequestedAt is null &&
+        !finishing && !connectBusy && TargetPermitted;
+
+    private async Task SetSpeedAsync(int next)
     {
-        if (pad is not { CanMove: true, Limits: { } limits } current ||
-            !HasFreshSpeed || speedBusy || IsStarting || stopBusy || stopRequestedAt is not null || !TargetPermitted) return;
-        int baseSpeed = speed is int moving and > 0 ? moving : target;
-        int next = FitSpeed(limits, baseSpeed + direction * Math.Max(limits.Step, 10));
-        if (next == baseSpeed) return;
-        if (speed is 0)
+        if (pad is not { Limits: { } limits } current || !CanSetSpeed || !EffectiveLimits(limits).Accepts(next)) return;
+        if (speed is 0 || speed == next)
         {
             target = next;
+            Draw(DateTimeOffset.UtcNow);
             return;
         }
         speedBusy = true;
@@ -479,7 +486,6 @@ internal sealed partial class TrayController : ApplicationContext
             : speed > 0 ? "En marche"
             : session.StartedAt is not null ? "En pause"
             : "Prêt à démarrer");
-        bool controllable = pad?.CanMove == true;
         bool stopAvailable = pad?.CanStop == true;
         string action = countdownTo is not null ? "Annuler" : startBusy || commandStartAt is not null || stopRequestedAt is not null || speed > 0
             ? (HasFreshSpeed && speed > 0 ? "Pause" : "Arrêter")
@@ -492,17 +498,19 @@ internal sealed partial class TrayController : ApplicationContext
             pad?.Name ?? candidate?.Name ?? "WalkingPad", status, HasFreshSpeed ? speed : null,
             target, session.Steps, session.ActiveTime, session.Metres,
             session.EstimatedKcal(preferences.Weight), session.Kcal is not null,
-            controllable && HasFreshSpeed && !IsStarting && !stopBusy && stopRequestedAt is null && !speedBusy && TargetPermitted,
+            CanSetSpeed,
             enabled, action, session.StartedAt is not null && !finishing && !IsStarting && !stopBusy, preferences.Pinned is not null));
 
         bool canConnect() => !demo && (pad is null || !HasFreshSpeed && speed is not > 0 && !IsStarting);
     }
 
-    private int FitSpeed(SpeedRange limits, int speed)
+    private int FitSpeed(SpeedRange limits, int speed) => EffectiveLimits(limits).Fit(speed);
+
+    private SpeedRange EffectiveLimits(SpeedRange limits)
     {
         int max = Math.Clamp(preferences.Ceiling ?? limits.Max, limits.Min, limits.Max);
         max = limits.Min + (max - limits.Min) / limits.Step * limits.Step;
-        return (limits with { Max = max }).Fit(speed);
+        return limits with { Max = max };
     }
 
     private void Notice(string? message, int seconds = 9)
@@ -698,12 +706,13 @@ internal sealed partial class TrayController : ApplicationContext
         tray.Dispose();
         timer.Dispose();
         pinMenu.Dispose();
+        speedMenu.Dispose();
         menu.Dispose();
         dashboard.Dispose();
         ExitThread();
     }
 
-    internal async Task SimulateUiAsync()
+    internal async Task SimulateUiAsync(Func<int> updateChecks)
     {
         SelfTest.CheckTrayStyle(dashboard.Handle);
         nint dashboardWindow = dashboard.Handle;
@@ -732,6 +741,13 @@ internal sealed partial class TrayController : ApplicationContext
             preview.Save(Path.Combine(root, "menu.png"));
         }
         menu.Close();
+        int checksBefore = updateChecks();
+        var updates = menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Rechercher les mises à jour…");
+        updates.PerformClick();
+        updates.PerformClick();
+        if (updateChecks() != checksBefore + 2)
+            throw new InvalidOperationException("Rechercher les mises à jour doit vérifier même si un résultat est déjà affiché.");
+        HideUpdates();
         var secondary = Screen.AllScreens.FirstOrDefault(s => !s.Primary);
         if (secondary is not null)
         {
@@ -748,6 +764,7 @@ internal sealed partial class TrayController : ApplicationContext
         Click("selectPad");
         await WaitFor(() => picker is null, "selection returns to the dashboard");
         await WaitFor(() => HasFreshSpeed && speed == 0, "initial telemetry");
+        pad = new DemoPad(PadFamily.Ftms);
         Click("primary");
         await WaitFor(() => countdownTo is not null, "countdown visible");
         Click("primary");
@@ -755,16 +772,35 @@ internal sealed partial class TrayController : ApplicationContext
         if (speed != 0 || session.StartedAt is not null)
             throw new InvalidOperationException("Annuler a démarré la séance.");
 
+        pad = new DemoPad(PadFamily.Classic);
+        Click("speed");
+        ChoosePreset(200);
+        if (speed != 0 || target != 200)
+            throw new InvalidOperationException("Choisir une vitesse à l’arrêt doit seulement changer la consigne.");
         Click("primary");
-        await WaitFor(() => speed > 0, "walking started");
+        if (countdownTo is not null)
+            throw new InvalidOperationException("Le WalkingPad classique doit faire son propre décompte.");
+        await WaitFor(() => speed == 200, "walking started at selected speed");
         Guid id = session.Id;
         if (pad is not DemoPad simulated) throw new InvalidOperationException("Simulation absente.");
         await simulated.SetSpeedAsync(150, CancellationToken.None);
         await WaitFor(() => speed == 150 && session.Steps > 0, "separate live speed");
-        Click("plus");
-        await WaitFor(() => speed == 160 && target == 160 && !speedBusy, "plus sends a speed command");
-        Click("minus");
-        await WaitFor(() => speed == 150 && target == 150 && !speedBusy, "minus sends a speed command");
+        Click("speed");
+        if (!speedMenu.Visible)
+            throw new InvalidOperationException("Le menu de vitesse doit être accessible depuis Vitesse réelle.");
+        using (var preview = new Bitmap(speedMenu.Width, speedMenu.Height))
+        {
+            speedMenu.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+            preview.Save(Path.Combine(root, "speed-menu.png"));
+        }
+        ChoosePreset(250);
+        await WaitFor(() => speed == 250 && target == 250 && !speedBusy, "preset changes speed directly");
+        Click("speed");
+        if (speedMenu.Items["speedInput"] is not ToolStripTextBox input)
+            throw new InvalidOperationException("Champ de vitesse personnalisée absent.");
+        input.Text = "2,3";
+        speedMenu.Items["applySpeed"]!.PerformClick();
+        await WaitFor(() => speed == 230 && target == 230 && !speedBusy, "custom value changes speed directly");
         Click("primary");
         await WaitFor(() => speed == 0 && stopRequestedAt is null, "confirmed pause");
         var savedSteps = session.Steps;
@@ -811,6 +847,12 @@ internal sealed partial class TrayController : ApplicationContext
             if (dashboard.Controls[name] is not Button { Enabled: true } button)
                 throw new InvalidOperationException($"Commande grisée ou absente : {name}");
             button.PerformClick();
+        }
+
+        void ChoosePreset(int value)
+        {
+            var item = speedMenu.Items.OfType<ToolStripMenuItem>().Single(i => Equals(i.Tag, value));
+            item.PerformClick();
         }
 
         static async Task WaitFor(Func<bool> condition, string operation)
