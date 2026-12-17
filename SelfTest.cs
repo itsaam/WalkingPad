@@ -122,7 +122,7 @@ internal static class SelfTest
             try
             {
                 await controller.SimulateUiAsync();
-                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: cancel, speed, pause, strip, widget, resume, finish.");
+                File.WriteAllText(reportPath, "PASS Real WinForms controls with simulated pad: inline device selection, cancel, speed, pause, strip, widget, resume, finish.");
                 exitCode = 0;
             }
             catch (Exception e)
@@ -147,6 +147,15 @@ internal static class SelfTest
         Save(PanelMode.Full, "pause", now with { Status = "En pause", Speed = 0, Action = "Reprendre" });
         Save(PanelMode.Strip, "bandeau", now);
         Save(PanelMode.Widget, "mini-widget", now);
+        PadCandidate[] devices =
+        [
+            new(1, Windows.Devices.Bluetooth.BluetoothAddressType.Public, "WalkingPad", "WalkingPad classique", -45),
+            new(2, Windows.Devices.Bluetooth.BluetoothAddressType.Public, "Tapis de démonstration", "FTMS", -64)
+        ];
+        form.UpdatePicker(new(devices[..1], "Choisis ton tapis dans la liste."));
+        Save(PanelMode.Full, "connexion", now);
+        form.UpdatePicker(new(devices, "Le service Bluetooth est déjà utilisé. Ferme Belt Control et KS Fit, puis réessaie."));
+        Save(PanelMode.Full, "connexion-erreur", now);
         return;
 
         void Save(PanelMode mode, string name, DisplayState state)

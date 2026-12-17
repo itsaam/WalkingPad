@@ -18,6 +18,8 @@ internal sealed class TrayController : ApplicationContext
     private WalkSession session = new();
     private IPad? pad;
     private PadCandidate? candidate;
+    private PadPicker? picker;
+    private CancellationTokenSource? scanCancellation;
     private int target = 100;
     private int? speed;
     private DateTimeOffset? speedAt, lastPoll, countdownTo, commandStartAt, stopSentAt, stopRequestedAt;
@@ -49,9 +51,13 @@ internal sealed class TrayController : ApplicationContext
         dashboard.Finish += async () => await FinishAsync();
         dashboard.ClosePanel += HidePanel;
         dashboard.Expand += Open;
+        dashboard.ScanAgain += async () => await ScanPadsAsync();
+        dashboard.ChoosePad += async choice => await ConnectAsync(choice);
+        dashboard.CancelPicker += ClosePicker;
         dashboard.Escape += async () =>
         {
-            if (IsStarting || speed > 0)
+            if (picker is not null) ClosePicker();
+            else if (IsStarting || speed > 0)
                 await PrimaryAsync();
             else HidePanel();
         };
@@ -318,53 +324,124 @@ internal sealed class TrayController : ApplicationContext
 
     private async Task SelectPadAsync()
     {
-        if (connectBusy || demo || IsStarting || stopBusy || finishing) return;
+        if (connectBusy || IsStarting || stopBusy || finishing) return;
         if (HasFreshSpeed && speed > 0)
         {
             Notice("Arrête le tapis avant de changer d’appareil.");
             return;
         }
-        using var picker = new DeviceDialog();
-        if (picker.ShowDialog(dashboard) != DialogResult.OK || picker.Selected is not { } choice) return;
-        if (session.StartedAt is not null && candidate?.Address != choice.Address)
+        Open();
+        if (picker is null) await ScanPadsAsync();
+    }
+
+    private void SetPicker(PadPicker? next)
+    {
+        picker = next;
+        dashboard.UpdatePicker(next);
+    }
+
+    private void ClosePicker()
+    {
+        if (picker is null || connectBusy) return;
+        scanCancellation?.Cancel();
+        SetPicker(null);
+        Draw(DateTimeOffset.UtcNow);
+    }
+
+    private async Task ScanPadsAsync()
+    {
+        if (connectBusy || picker?.Scanning == true) return;
+        using var cancellation = new CancellationTokenSource();
+        scanCancellation = cancellation;
+        SetPicker(new([], "Allume ton tapis et rapproche-le du PC.", Scanning: true));
+        try
         {
-            Notice("Termine la séance avant de changer de tapis.");
-            return;
+            IReadOnlyList<PadCandidate> found = demo
+                ? [new(1, Windows.Devices.Bluetooth.BluetoothAddressType.Public, "WalkingPad P1", "WalkingPad classique", -45)]
+                : await PadConnection.ScanAsync(cancellation.Token);
+            if (cancellation.IsCancellationRequested) return;
+            SetPicker(new(found, found.Count == 0 ? "Ferme Belt Control et KS Fit, puis relance la recherche."
+                : "Choisis ton tapis dans la liste."));
         }
-        await ConnectAsync(choice);
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            if (!cancellation.IsCancellationRequested) SetPicker(new([], e.Message));
+        }
+        finally
+        {
+            if (ReferenceEquals(scanCancellation, cancellation)) scanCancellation = null;
+        }
     }
 
     private async Task ConnectAsync(PadCandidate choice)
     {
         if (connectBusy || IsStarting || stopBusy || speedBusy) return;
+        if (HasFreshSpeed && speed > 0)
+        {
+            if (picker is { } view) SetPicker(view with { Hint = "Arrête le tapis avant de changer d’appareil." });
+            else Notice("Arrête le tapis avant de changer d’appareil.");
+            return;
+        }
+        if (session.StartedAt is not null && candidate?.Address != choice.Address)
+        {
+            if (picker is { } view) SetPicker(view with { Hint = "Termine la séance avant de changer de tapis." });
+            else Notice("Termine la séance avant de changer de tapis.");
+            return;
+        }
+        var choices = picker?.Results ?? [choice];
         connectBusy = true;
+        SetPicker(new(choices, $"Connexion à {choice.Name}…", Connecting: true));
         Notice(null);
         candidate = choice;
         movement?.Cancel();
-        if (pad is { } old)
-        {
-            pad = null;
-            session.BreakLink();
-            await old.DisposeAsync();
-        }
-        speed = null;
-        speedAt = null;
-        stopRequestedAt = stopSentAt = lastPoll = null;
-        finishAfterStop = false;
-        Draw(DateTimeOffset.UtcNow);
+        IPad? pending = null;
         try
         {
-            var connected = await PadConnection.ConnectAsync(choice);
-            if (exiting) { await connected.DisposeAsync(); return; }
-            pad = connected;
-            if (connected.Limits is { } limits) target = FitSpeed(limits, target);
+            if (pad is { } old)
+            {
+                pad = null;
+                session.BreakLink();
+                await old.DisposeAsync();
+            }
+            speed = null;
+            speedAt = null;
+            stopRequestedAt = stopSentAt = lastPoll = null;
+            finishAfterStop = false;
+            Draw(DateTimeOffset.UtcNow);
+            pending = demo ? new DemoPad() : await PadConnection.ConnectAsync(choice);
+            PadReading? first = pending.Family == PadFamily.Classic ? await ReadStartupStatusAsync(pending) : null;
+            if (exiting) return;
+            pad = pending;
+            pending = null;
+            if (pad.Limits is { } limits) target = FitSpeed(limits, target);
+            if (first is { } data) Accept(data, DateTimeOffset.UtcNow);
+            SetPicker(null);
         }
         catch (Exception e)
         {
-            Notice(e.Message);
-            ShowMessage(e.Message, "Connexion au tapis", MessageBoxIcon.Information);
+            SetPicker(new(choices, e.Message));
         }
-        finally { connectBusy = false; }
+        finally
+        {
+            if (pending is not null) await pending.DisposeAsync();
+            connectBusy = false;
+            Draw(DateTimeOffset.UtcNow);
+        }
+    }
+
+    private static async Task<PadReading> ReadStartupStatusAsync(IPad connected)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            await connected.PollAsync();
+            for (int tick = 0; tick < 5; tick++)
+            {
+                if (connected.TryRead(out var reading) && reading.Sample.Speed is not null) return reading;
+                await Task.Delay(120);
+            }
+        }
+        throw new TimeoutException("Le tapis ne transmet pas ses mesures. Ferme Belt Control et KS Fit, puis réessaie.");
     }
 
     private void Draw(DateTimeOffset now)
@@ -428,6 +505,7 @@ internal sealed class TrayController : ApplicationContext
 
     private void HidePanel()
     {
+        ClosePicker();
         if (preferences.Pinned is PanelMode pinned)
         {
             dashboard.SetMode(pinned, reposition: true);
@@ -523,6 +601,7 @@ internal sealed class TrayController : ApplicationContext
             return;
         }
         exiting = true;
+        scanCancellation?.Cancel();
         timer.Stop();
         movement?.Cancel();
         if (pad is { } current) await current.DisposeAsync();
@@ -538,6 +617,11 @@ internal sealed class TrayController : ApplicationContext
 
     internal async Task SimulateUiAsync()
     {
+        await SelectPadAsync();
+        if (picker?.Results.Count != 1 || dashboard.Controls["devices"] is not ListBox { Visible: true })
+            throw new InvalidOperationException("La sélection Bluetooth doit apparaître dans le panneau.");
+        Click("selectPad");
+        await WaitFor(() => picker is null, "selection returns to the dashboard");
         await WaitFor(() => HasFreshSpeed && speed == 0, "initial telemetry");
         Click("primary");
         await WaitFor(() => countdownTo is not null, "countdown visible");

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
@@ -35,6 +36,7 @@ internal sealed class PadConnection : IPad
     private static readonly Guid KingSmithNew = Uuid(0x1234);
     private static readonly Guid FitShow = Uuid(0xFFF0);
     private readonly BluetoothLEDevice device;
+    private readonly GattSession session;
     private readonly GattDeviceService service;
     private readonly GattCharacteristic updates;
     private GattCharacteristic? commands;
@@ -48,10 +50,11 @@ internal sealed class PadConnection : IPad
     private bool requestControl = true;
     private bool controlUncertain;
 
-    private PadConnection(BluetoothLEDevice device, GattDeviceService service, GattCharacteristic updates,
+    private PadConnection(BluetoothLEDevice device, GattSession session, GattDeviceService service, GattCharacteristic updates,
         GattCharacteristic? commands, PadCandidate candidate, PadFamily family, SpeedRange? limits)
     {
         this.device = device;
+        this.session = session;
         this.service = service;
         this.updates = updates;
         this.commands = commands;
@@ -84,7 +87,8 @@ internal sealed class PadConnection : IPad
             seen.AddOrUpdate(e.BluetoothAddress, candidate, (_, existing) => candidate with
             {
                 Name = name.Length == 0 ? existing.Name : name,
-                Protocol = hint == "À identifier" ? existing.Protocol : hint
+                Protocol = hint == "À identifier" ? existing.Protocol : hint,
+                AddressType = candidate.AddressType == BluetoothAddressType.Unspecified ? existing.AddressType : candidate.AddressType
             });
         };
         var scanFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -108,79 +112,136 @@ internal sealed class PadConnection : IPad
             ? await BluetoothLEDevice.FromBluetoothAddressAsync(candidate.Address, candidate.AddressType)
             : await BluetoothLEDevice.FromBluetoothAddressAsync(candidate.Address);
         if (device is null) throw new InvalidOperationException("Tapis introuvable. Relance la recherche.");
-        var retained = new List<GattDeviceService>();
+        GattSession? connection = null;
+        bool attached = false;
+        bool recognized = false;
+        string? failure = null;
         try
         {
-            var found = await device.GetGattServicesAsync(BluetoothCacheMode.Uncached);
-            retained.AddRange(found.Services);
-            if (found.Status != GattCommunicationStatus.Success)
-                throw new InvalidOperationException("Connexion Bluetooth impossible. Ferme KS Fit ou Belt Control, puis réessaie.");
-
-            var supported = found.Services
-                .Where(s => s.Uuid == ClassicService || s.Uuid == FtmsService)
-                .OrderByDescending(s => s.Uuid == FtmsService);
-            foreach (var service in supported)
+            connection = await GattSession.FromDeviceIdAsync(device.BluetoothDeviceId);
+            if (connection is null) throw new InvalidOperationException("Windows ne peut pas ouvrir de session Bluetooth avec ce tapis.");
+            if (connection.CanMaintainConnection) connection.MaintainConnection = true;
+            Guid? advertised = candidate.Protocol switch
             {
-                var family = service.Uuid == ClassicService ? PadFamily.Classic : PadFamily.Ftms;
-                var result = await service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached);
-                if (result.Status != GattCommunicationStatus.Success) continue;
-                var updates = result.Characteristics.FirstOrDefault(c =>
-                    c.Uuid == Uuid(family == PadFamily.Classic ? 0xFE01 : 0x2ACD));
-                var commands = result.Characteristics.FirstOrDefault(c =>
-                    c.Uuid == Uuid(family == PadFamily.Classic ? 0xFE02 : 0x2AD9) &&
-                    (c.CharacteristicProperties & (family == PadFamily.Classic
-                        ? GattCharacteristicProperties.Write | GattCharacteristicProperties.WriteWithoutResponse
-                        : GattCharacteristicProperties.Write)) != 0);
-                if (updates is null || family == PadFamily.Classic && commands is null) continue;
-
-                SpeedRange? limits = SpeedRange.Classic;
-                if (family == PadFamily.Ftms)
+                "WalkingPad classique" => ClassicService,
+                "FTMS" => FtmsService,
+                _ => null
+            };
+            foreach (var cache in new[] { BluetoothCacheMode.Cached, BluetoothCacheMode.Uncached })
+            {
+                var found = advertised is { } uuid
+                    ? await device.GetGattServicesForUuidAsync(uuid, cache)
+                    : await device.GetGattServicesAsync(cache);
+                GattDeviceService? usedService = null;
+                try
                 {
-                    limits = null;
-                    var range = result.Characteristics.FirstOrDefault(c => c.Uuid == Uuid(0x2AD4));
-                    if (range is not null)
+                    if (found.Status != GattCommunicationStatus.Success)
                     {
-                        var read = await range.ReadValueAsync(BluetoothCacheMode.Uncached);
-                        if (read.Status == GattCommunicationStatus.Success)
-                            limits = SpeedRange.FromFtms(ToBytes(read.Value));
+                        failure = DescribeGattFailure(found.Status, "Recherche du service");
+                        continue;
+                    }
+                    var supported = found.Services.Where(s => s.Uuid == ClassicService || s.Uuid == FtmsService)
+                        .OrderByDescending(s => s.Uuid == FtmsService);
+                    foreach (var service in supported)
+                    {
+                        recognized = true;
+                        PadConnection? pad;
+                        string? issue;
+                        try { (pad, issue) = await OpenServiceAsync(device, connection, service, candidate, cache); }
+                        catch (COMException e)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"GATT {service.Uuid}, {cache}: {e}");
+                            failure = "Windows n’a pas pu ouvrir le service Bluetooth.";
+                            continue;
+                        }
+                        if (pad is null)
+                        {
+                            failure = issue;
+                            continue;
+                        }
+                        usedService = service;
+                        attached = true;
+                        return pad;
                     }
                 }
-
-                var pad = new PadConnection(device, service, updates, commands, candidate, family, limits);
-                updates.ValueChanged += pad.DataChanged;
-                if (family == PadFamily.Ftms && commands is not null)
+                finally
                 {
-                    commands.ValueChanged += pad.ReplyChanged;
-                    if (!await SubscribeAsync(commands, indicate: true))
-                    {
-                        commands.ValueChanged -= pad.ReplyChanged;
-                        pad.commands = null;
-                    }
+                    foreach (var service in found.Services)
+                        if (!ReferenceEquals(service, usedService)) service.Dispose();
                 }
-                if (!await SubscribeAsync(updates, indicate: false))
-                {
-                    updates.ValueChanged -= pad.DataChanged;
-                    if (commands is not null) commands.ValueChanged -= pad.ReplyChanged;
-                    continue;
-                }
-                retained.Remove(service);
-                return pad;
             }
-
-            string familyName = found.Services.Any(s => s.Uuid == KingSmithNew) ? "KingSmith récent" :
-                found.Services.Any(s => s.Uuid == FitShow) ? "FitShow" : "Protocole Bluetooth inconnu";
-            throw new NotSupportedException($"{familyName}. Ce tapis n’expose pas de profil pris en charge.");
-        }
-        catch
-        {
-            device.Dispose();
-            throw;
+            if (recognized || advertised is not null || failure is not null)
+                throw new InvalidOperationException(
+                    (failure ?? "Le service Bluetooth annoncé ne répond pas.") + " Ferme Belt Control et KS Fit, puis réessaie.");
+            throw new NotSupportedException($"{candidate.Protocol} : aucun service WalkingPad classique ou FTMS trouvé.");
         }
         finally
         {
-            foreach (var service in retained) service.Dispose();
+            if (!attached)
+            {
+                if (connection is { CanMaintainConnection: true }) connection.MaintainConnection = false;
+                connection?.Dispose();
+                device.Dispose();
+            }
         }
     }
+
+    private static async Task<(PadConnection? Pad, string? Issue)> OpenServiceAsync(BluetoothLEDevice device,
+        GattSession connection, GattDeviceService service, PadCandidate candidate, BluetoothCacheMode cache)
+    {
+        var family = service.Uuid == ClassicService ? PadFamily.Classic : PadFamily.Ftms;
+        // Explicit shared access avoids the implicit exclusive open of GetCharacteristicsAsync.
+        var access = await service.OpenAsync(GattSharingMode.SharedReadAndWrite);
+        if (access is not (GattOpenStatus.Success or GattOpenStatus.AlreadyOpened))
+            return (null, access switch
+            {
+                GattOpenStatus.SharingViolation => "Le service Bluetooth est déjà utilisé.",
+                GattOpenStatus.AccessDenied => "Windows refuse l’accès au service Bluetooth.",
+                _ => $"Ouverture du service Bluetooth impossible ({access})."
+            });
+        var result = await service.GetCharacteristicsAsync(cache);
+        if (result.Status != GattCommunicationStatus.Success)
+            return (null, DescribeGattFailure(result.Status, "Lecture des canaux Bluetooth"));
+        var updates = result.Characteristics.FirstOrDefault(c =>
+            c.Uuid == Uuid(family == PadFamily.Classic ? 0xFE01 : 0x2ACD));
+        var commands = result.Characteristics.FirstOrDefault(c =>
+            c.Uuid == Uuid(family == PadFamily.Classic ? 0xFE02 : 0x2AD9) &&
+            (c.CharacteristicProperties & (family == PadFamily.Classic
+                ? GattCharacteristicProperties.Write | GattCharacteristicProperties.WriteWithoutResponse
+                : GattCharacteristicProperties.Write)) != 0);
+        if (updates is null || family == PadFamily.Classic && commands is null)
+            return (null, "Canal de mesure ou de commande introuvable.");
+
+        SpeedRange? limits = family == PadFamily.Classic ? SpeedRange.Classic : null;
+        if (family == PadFamily.Ftms && result.Characteristics.FirstOrDefault(c => c.Uuid == Uuid(0x2AD4)) is { } range)
+        {
+            var read = await range.ReadValueAsync(cache);
+            if (read.Status == GattCommunicationStatus.Success) limits = SpeedRange.FromFtms(ToBytes(read.Value));
+        }
+
+        var pad = new PadConnection(device, connection, service, updates, commands, candidate, family, limits);
+        updates.ValueChanged += pad.DataChanged;
+        if (family == PadFamily.Ftms && commands is not null)
+        {
+            commands.ValueChanged += pad.ReplyChanged;
+            if (!await SubscribeAsync(commands, indicate: true))
+            {
+                commands.ValueChanged -= pad.ReplyChanged;
+                pad.commands = null;
+            }
+        }
+        if (await SubscribeAsync(updates, indicate: false)) return (pad, null);
+        updates.ValueChanged -= pad.DataChanged;
+        if (commands is not null) commands.ValueChanged -= pad.ReplyChanged;
+        return (null, "Le tapis refuse l’envoi des mesures Bluetooth.");
+    }
+
+    private static string DescribeGattFailure(GattCommunicationStatus status, string stage) => status switch
+    {
+        GattCommunicationStatus.Unreachable => $"{stage} : le tapis ne répond pas.",
+        GattCommunicationStatus.AccessDenied => $"{stage} : Windows refuse l’accès.",
+        _ => $"{stage} impossible ({status})."
+    };
 
     public async Task PollAsync()
     {
@@ -266,7 +327,9 @@ internal sealed class PadConnection : IPad
             updates.ValueChanged -= DataChanged;
             if (commands is not null) commands.ValueChanged -= ReplyChanged;
             readings.Writer.TryComplete();
+            if (session.CanMaintainConnection) session.MaintainConnection = false;
             service.Dispose();
+            session.Dispose();
             device.Dispose();
         }
         finally { operation.Release(); }

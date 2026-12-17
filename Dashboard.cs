@@ -12,6 +12,8 @@ internal sealed record DisplayState(
     string Name, string Status, int? Speed, int Target, int? Steps, TimeSpan Time, int? Metres, int? Kcal,
     bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned);
 
+internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
+
 internal sealed class Dashboard : Form
 {
     private static readonly Color Surface = Color.FromArgb(19, 19, 19);
@@ -23,7 +25,13 @@ internal sealed class Dashboard : Form
     private static readonly CultureInfo French = CultureInfo.GetCultureInfo("fr-FR");
     private readonly Dictionary<string, ActionButton> buttons = new();
     private readonly ToolTip toolTip = new();
+    private readonly ListBox devices = new()
+    {
+        Name = "devices", AccessibleName = "Tapis Bluetooth détectés", BackColor = Surface, ForeColor = Ink,
+        BorderStyle = BorderStyle.None, DrawMode = DrawMode.OwnerDrawFixed, IntegralHeight = false, Visible = false
+    };
     private DisplayState? state;
+    private PadPicker? picker;
     private PanelMode mode;
     private Point? dragStart;
     private Point originalLocation;
@@ -40,6 +48,14 @@ internal sealed class Dashboard : Form
         ShowInTaskbar = false;
         BackColor = Surface;
         DoubleBuffered = true;
+        Controls.Add(devices);
+        devices.DrawItem += DrawCandidate;
+        devices.SelectedIndexChanged += (_, _) => { if (picker is not null) LayoutPickerButtons(); };
+        devices.DoubleClick += (_, _) => ChooseSelected();
+        devices.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ChooseSelected(); }
+        };
         KeyPreview = true;
         SetMode(PanelMode.Full, reposition: false);
         DpiChanged += (_, _) => SetMode(mode, reposition: false);
@@ -73,6 +89,8 @@ internal sealed class Dashboard : Form
     }
 
     public event Action? Primary, Finish, ClosePanel, Expand, Escape;
+    public event Action? ScanAgain, CancelPicker;
+    public event Action<PadCandidate>? ChoosePad;
     public event Action<int>? AdjustSpeed;
     public event Action<Control>? PinMenu;
     public PanelMode Mode => mode;
@@ -103,14 +121,46 @@ internal sealed class Dashboard : Form
     {
         if (state == next) return;
         state = next;
-        AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {FormatSpeed(next.Speed)} km/h. " +
-            $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
+        if (picker is null)
+            AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {FormatSpeed(next.Speed)} km/h. " +
+                $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
         LayoutButtons();
         Invalidate();
     }
 
+    public void UpdatePicker(PadPicker? next)
+    {
+        if (picker == next) return;
+        bool changedList = !ReferenceEquals(picker?.Results, next?.Results);
+        ulong? selected = (devices.SelectedItem as PadCandidate)?.Address;
+        picker = next;
+        if (changedList)
+        {
+            devices.BeginUpdate();
+            devices.Items.Clear();
+            if (next is { Results.Count: > 0 })
+            {
+                devices.Items.AddRange(next.Results.Cast<object>().ToArray());
+                for (int i = 0; i < next.Results.Count; i++)
+                    if (next.Results[i].Address == selected) { devices.SelectedIndex = i; break; }
+                if (devices.SelectedIndex < 0 && next.Results.Count == 1) devices.SelectedIndex = 0;
+            }
+            devices.EndUpdate();
+        }
+        if (next is not null) AccessibleDescription = next.Hint;
+        LayoutButtons();
+        Invalidate();
+    }
+
+    private void ChooseSelected()
+    {
+        if (picker is { Connecting: false, Scanning: false } && devices.SelectedItem is PadCandidate candidate)
+            ChoosePad?.Invoke(candidate);
+    }
+
     private void LayoutButtons()
     {
+        devices.Visible = mode == PanelMode.Full && picker is { Results.Count: > 0 };
         if (mode != PanelMode.Full)
         {
             foreach (var b in buttons.Values) b.Visible = false;
@@ -119,6 +169,14 @@ internal sealed class Dashboard : Form
             return;
         }
 
+        if (picker is not null)
+        {
+            LayoutPickerButtons();
+            return;
+        }
+
+        foreach (string key in new[] { "selectPad", "scanAgain", "backPicker" })
+            if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         if (buttons.TryGetValue("expand", out var expand)) expand.Visible = false;
         var pin = ActionAt("pin", state?.Pinned == true ? "Affichage épinglé" : "Options d’épinglage",
             "Pin", 215, 10, 28, 28, () => PinMenu?.Invoke(buttons["pin"]));
@@ -137,6 +195,55 @@ internal sealed class Dashboard : Form
         var end = ActionAt("end", "Terminer", null, 176, 232, 94, 33, () => Finish?.Invoke());
         end.Caption = "Terminer";
         end.Enabled = state?.EndEnabled == true;
+    }
+
+    private void LayoutPickerButtons()
+    {
+        if (picker is null || mode != PanelMode.Full) return;
+        foreach (string key in new[] { "expand", "pin", "minus", "plus", "primary", "end" })
+            if (buttons.TryGetValue(key, out var item)) item.Visible = false;
+        ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
+        var refresh = ActionAt("scanAgain", "Relancer la recherche Bluetooth", null, 169, 40, 100, 25, () => ScanAgain?.Invoke());
+        refresh.Caption = "Rechercher";
+        refresh.Bordered = true;
+        refresh.Enabled = !picker.Scanning && !picker.Connecting;
+        var select = ActionAt("selectPad", "Connecter le tapis sélectionné", null, 14, 232, 153, 33, ChooseSelected);
+        select.Caption = picker.Connecting ? "Connexion…" : "Connecter";
+        select.Primary = true;
+        select.Enabled = !picker.Connecting && !picker.Scanning && devices.SelectedItem is PadCandidate;
+        var back = ActionAt("backPicker", "Retour au panneau", null, 176, 232, 94, 33, () => CancelPicker?.Invoke());
+        back.Caption = "Retour";
+        back.Enabled = !picker.Connecting;
+        devices.Bounds = new Rectangle(Px(14), Px(71), Px(256), Px(111));
+        devices.ItemHeight = Px(37);
+        devices.Enabled = !picker.Connecting;
+        devices.Invalidate();
+    }
+
+    private void DrawCandidate(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || devices.Items[e.Index] is not PadCandidate candidate) return;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        var state = g.Save();
+        g.TranslateTransform(e.Bounds.Left, e.Bounds.Top);
+        g.ScaleTransform(DeviceDpi / 96f, DeviceDpi / 96f);
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+        using var fill = new SolidBrush(Surface);
+        g.FillRectangle(fill, 0, 0, 256, 37);
+        if (selected)
+        {
+            using var background = new SolidBrush(Color.FromArgb(37, 37, 37));
+            using var outline = new Pen(Color.FromArgb(73, 73, 73));
+            using var row = Rounded(new RectangleF(.5f, .5f, e.Bounds.Width * 96f / DeviceDpi - 2, 34), 6);
+            g.FillPath(background, row);
+            g.DrawPath(outline, row);
+        }
+        float max = e.Bounds.Width * 96f / DeviceDpi - 22;
+        Draw(g, Shorten(g, candidate.Name, max, 12, 2), 9, 3, 12, Ink, 2);
+        Draw(g, candidate.Protocol, 9, 19, 10, Muted);
+        g.Restore(state);
     }
 
     private ActionButton ActionAt(string key, string name, string? icon, int x, int y, int w, int h, Action onClick)
@@ -170,9 +277,31 @@ internal sealed class Dashboard : Form
         using var rounded = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), mode == PanelMode.Full ? 12 : 9);
         using var stroke = new Pen(Outline);
         g.DrawPath(stroke, rounded);
+        if (mode == PanelMode.Full && picker is { } selection)
+        {
+            PaintPicker(g, selection);
+            return;
+        }
         if (state is not { } model) return;
         if (mode == PanelMode.Full) PaintFull(g, model);
         else PaintCompact(g, model, mode == PanelMode.Widget);
+    }
+
+    private static void PaintPicker(Graphics g, PadPicker selection)
+    {
+        Draw(g, "Choisir un tapis", 14, 12, 14, Ink, 2);
+        Draw(g, "Bluetooth", 14, 31, 10, Muted);
+        Draw(g, selection.Scanning ? "Recherche en cours…" : "Appareils détectés", 14, 49, 11, Muted);
+        if (selection.Results.Count == 0)
+        {
+            using var outline = new Pen(Outline);
+            using var area = Rounded(new RectangleF(14.5f, 71.5f, 255, 109), 8);
+            g.DrawPath(outline, area);
+            Draw(g, selection.Scanning ? "Recherche des tapis à proximité…" : "Aucun tapis affiché",
+                24, 114, 11, Muted);
+        }
+        using var fontColor = new SolidBrush(Muted);
+        g.DrawString(selection.Hint, Art.Font(10, 0), fontColor, new RectangleF(14, 190, 256, 39));
     }
 
     private static void PaintFull(Graphics g, DisplayState model)
