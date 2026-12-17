@@ -14,6 +14,9 @@ internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
     public bool CanMove => true;
     public bool CanStop => true;
     internal int SpeedWriteCount { get; private set; }
+    internal int StopWriteCount { get; private set; }
+    internal bool HoldStopConfirmation { get; set; }
+    internal bool Disconnected { get; private set; }
     public bool TryRead(out PadReading reading) => readings.TryDequeue(out reading);
 
     public Task PollAsync()
@@ -31,9 +34,12 @@ internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
     public Task StartAsync(int speed, CancellationToken token) => SetSpeedAsync(speed, token);
     public Task StopAsync(bool pause)
     {
-        speed = 0;
+        StopWriteCount++;
+        if (!HoldStopConfirmation) ReportStopped();
         return PollAsync();
     }
+
+    internal void ReportStopped() => speed = 0;
 
     public Task SetSpeedAsync(int speed, CancellationToken token)
     {
@@ -43,5 +49,9 @@ internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
         return PollAsync();
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        Disconnected = true;
+        return ValueTask.CompletedTask;
+    }
 }

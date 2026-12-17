@@ -12,7 +12,8 @@ internal readonly record struct PanelOffset(double X, double Y);
 
 internal sealed record DisplayState(
     string Name, string Status, int? Speed, int Target, int? Steps, TimeSpan Time, int? Metres, int? Kcal,
-    bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned);
+    bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned,
+    SpeedUnit Unit = SpeedUnit.KilometresPerHour, string Goal = "Objectif");
 
 internal sealed record PadPicker(IReadOnlyList<PadCandidate> Results, string Hint, bool Scanning = false, bool Connecting = false);
 internal sealed record UpdatePanel(string Repository, string Version, string Hint, string Action, bool Enabled);
@@ -54,6 +55,7 @@ internal sealed partial class Dashboard : TrayForm
         DoubleBuffered = true;
         Controls.Add(devices);
         Controls.AddRange([weightPreference, speedPreference]);
+        InitializeSelection();
         foreach (var field in new[] { weightPreference, speedPreference })
         {
             field.Enter += (_, _) => Invalidate();
@@ -113,6 +115,7 @@ internal sealed partial class Dashboard : TrayForm
     internal event Action? PlacementChanged;
     public event Action<PadCandidate>? ChoosePad;
     public event Action<Control>? SpeedMenu;
+    public event Action<Control>? GoalMenu;
     public event Action<Control>? PinMenu;
     public PanelMode Mode => mode;
     internal string? TargetMonitor;
@@ -178,11 +181,12 @@ internal sealed partial class Dashboard : TrayForm
     public void UpdateState(DisplayState next)
     {
         if (state == next) return;
+        bool layoutChanged = !SelectionOpen || state?.Adjust != next.Adjust;
         state = next;
         if (picker is null && updatePanel is null && !SettingsOpen)
-            AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {FormatSpeed(next.Speed)} km/h. " +
+            AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {SpeedUnits.Format(next.Speed, next.Unit)} {SpeedUnits.Label(next.Unit)}. " +
                 $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
-        LayoutButtons();
+        if (layoutChanged) LayoutButtons();
         Invalidate();
     }
 
@@ -218,9 +222,12 @@ internal sealed partial class Dashboard : TrayForm
 
     private void LayoutButtons()
     {
-        bool showSettings = mode == PanelMode.Full && SettingsOpen;
+        bool showSelection = mode == PanelMode.Full && SelectionOpen;
+        wheel.Visible = showSelection && !customSelection;
+        selectionInput.Visible = showSelection && customSelection;
+        bool showSettings = mode == PanelMode.Full && SettingsOpen && !showSelection;
         weightPreference.Visible = speedPreference.Visible = showSettings;
-        devices.Visible = mode == PanelMode.Full && !showSettings && updatePanel is null && picker is { Results.Count: > 0 };
+        devices.Visible = mode == PanelMode.Full && !showSettings && !showSelection && updatePanel is null && picker is { Results.Count: > 0 };
         if (mode != PanelMode.Full)
         {
             foreach (var b in buttons.Values) b.Visible = false;
@@ -228,6 +235,15 @@ internal sealed partial class Dashboard : TrayForm
             ActionAt("expand", "Ouvrir les commandes", "ChevronUp", x, 4, 24, 27, () => Expand?.Invoke());
             return;
         }
+
+        if (showSelection)
+        {
+            LayoutSelection();
+            return;
+        }
+
+        foreach (var pair in buttons.Where(pair => pair.Key.StartsWith("wheel", StringComparison.Ordinal)))
+            pair.Value.Visible = false;
 
         if (showSettings)
         {
@@ -240,7 +256,7 @@ internal sealed partial class Dashboard : TrayForm
 
         if (updatePanel is not null)
         {
-            foreach (string key in new[] { "expand", "pin", "speed", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
+            foreach (string key in new[] { "expand", "pin", "speed", "goal", "primary", "end", "updateBadge", "selectPad", "scanAgain", "backPicker" })
                 if (buttons.TryGetValue(key, out var item)) item.Visible = false;
             ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
             var action = ActionAt("updateAction", updatePanel.Action, null, 14, 232, 153, 33, () => UpdateAction?.Invoke());
@@ -278,6 +294,11 @@ internal sealed partial class Dashboard : TrayForm
             null, 138, 52, 132, 57, () => SpeedMenu?.Invoke(buttons["speed"]));
         speedReadout.PaintContent = PaintSpeedReadout;
         speedReadout.Enabled = state?.Adjust == true;
+        string goal = state?.Goal ?? "Objectif";
+        var goalButton = ActionAt("goal", $"Objectif de séance : {goal}", null, 178, 200, 92, 29,
+            () => GoalMenu?.Invoke(buttons["goal"]));
+        goalButton.Caption = goal;
+        goalButton.Bordered = true;
         string title = state?.Action ?? "Connecter";
         string? icon = title == "Pause" ? "PauseHeroiconsFine" : title is "Reprendre" or "Démarrer" ? "Play" : null;
         var primary = ActionAt("primary", title, icon, 14, 232, 153, 33, () => Primary?.Invoke());
@@ -292,7 +313,7 @@ internal sealed partial class Dashboard : TrayForm
     private void LayoutPickerButtons()
     {
         if (picker is null || mode != PanelMode.Full) return;
-        foreach (string key in new[] { "expand", "pin", "speed", "primary", "end", "updateBadge" })
+        foreach (string key in new[] { "expand", "pin", "speed", "goal", "primary", "end", "updateBadge" })
             if (buttons.TryGetValue(key, out var item)) item.Visible = false;
         ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
         var refresh = ActionAt("scanAgain", "Relancer la recherche Bluetooth", null, 169, 40, 100, 25, () => ScanAgain?.Invoke());
@@ -369,6 +390,11 @@ internal sealed partial class Dashboard : TrayForm
         using var rounded = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), mode == PanelMode.Full ? 12 : 9);
         using var stroke = new Pen(Outline);
         g.DrawPath(stroke, rounded);
+        if (mode == PanelMode.Full && SelectionOpen)
+        {
+            PaintSelection(g);
+            return;
+        }
         if (mode == PanelMode.Full && SettingsOpen)
         {
             PaintSettings(g);
@@ -424,19 +450,21 @@ internal sealed partial class Dashboard : TrayForm
             $"{elapsed / 3600}:{elapsed / 60 % 60:00}:{elapsed % 60:00}";
         Stat(g, "Temps actif", time, 14, 125);
         Stat(g, "Distance", FormatDistance(model.Metres), 144, 125);
-        var pace = model.Speed is int moving and > 0 ? (int)Math.Round(360000d / moving) : 0;
-        Stat(g, "Allure actuelle", pace > 0 ? $"{pace / 60}:{pace % 60:00} /km" : "–", 14, 163);
+        var pace = SpeedUnits.PaceSeconds(model.Speed ?? 0, model.Unit);
+        Stat(g, "Allure actuelle", pace > 0 ? $"{pace / 60}:{pace % 60:00} {SpeedUnits.PaceUnit(model.Unit)}" : "–", 14, 163);
         Stat(g, model.NativeEnergy ? "Calories (tapis)" : "Calories estimées",
             model.Kcal is int kcal ? $"{kcal:N0} kcal" : "–", 144, 163);
         string targetLabel = model.Action == "Reprendre" ? "Reprise à " : "Vitesse réglée · ";
-        Draw(g, targetLabel + FormatSpeed(model.Target) + " km/h", 14, 210, 11, Muted, 1);
+        string target = targetLabel + SpeedUnits.Format(model.Target, model.Unit) + " " + SpeedUnits.Label(model.Unit);
+        Draw(g, Shorten(g, target, 160, 11, 1), 14, 210, 11, Muted, 1);
     }
 
     private void PaintSpeedReadout(Graphics g)
     {
         Draw(g, "Vitesse réelle", 6, 6, 11, Muted);
-        float speedEnd = Draw(g, FormatSpeed(state?.Speed), 5, 20, 30, Ink, 2);
-        Draw(g, "km/h", speedEnd + 5, 37, 11, Muted);
+        SpeedUnit unit = state?.Unit ?? SpeedUnit.KilometresPerHour;
+        float speedEnd = Draw(g, SpeedUnits.Format(state?.Speed, unit), 5, 20, 30, Ink, 2);
+        Draw(g, SpeedUnits.Label(unit), speedEnd + 5, 37, 11, Muted);
         if (state?.Adjust != true) return;
         var saved = g.Save();
         g.TranslateTransform(125, 18);
@@ -447,14 +475,15 @@ internal sealed partial class Dashboard : TrayForm
 
     private static void PaintCompact(Graphics g, DisplayState model, bool widget)
     {
-        string speed = FormatSpeed(model.Speed);
+        string speed = SpeedUnits.Format(model.Speed, model.Unit);
+        string unit = SpeedUnits.Label(model.Unit);
         string steps = FormatSteps(model.Steps);
         string distance = FormatDistance(model.Metres);
         if (widget)
         {
             float right = Draw(g, steps, 11, 7, 24, Ink, 2);
             Draw(g, "pas", right + 5, 19, 11, Muted);
-            Draw(g, speed + " km/h", 12, 44, 11, Ink, 1);
+            Draw(g, speed + " " + unit, 12, 44, 11, Ink, 1);
             Line(g, 70, 44, 70, 55);
             Draw(g, distance, 81, 44, 11, Muted, 1);
             return;
@@ -463,7 +492,7 @@ internal sealed partial class Dashboard : TrayForm
         end = Draw(g, " pas", end + 1, 12, 10, Muted);
         Line(g, end + 6, 12, end + 6, 24);
         end = Draw(g, speed, end + 13, 10, 12, Ink, 2);
-        end = Draw(g, " km/h", end + 1, 12, 10, Muted);
+        end = Draw(g, " " + unit, end + 1, 12, 10, Muted);
         Line(g, end + 6, 12, end + 6, 24);
         Draw(g, distance, end + 13, 10, 12, Ink, 2);
     }
@@ -481,7 +510,6 @@ internal sealed partial class Dashboard : TrayForm
     }
 
     private static string FormatSteps(int? count) => count?.ToString("N0", French) ?? "–";
-    private static string FormatSpeed(int? speed) => speed is int s ? (s / 100m).ToString(s % 10 == 0 ? "0.0" : "0.00", French) : "–";
     private static string FormatDistance(int? metres) => metres is int m ? (m / 1000m).ToString("0.00", French) + " km" : "–";
     private int Px(int units) => (int)Math.Round(units * DeviceDpi / 96f);
 

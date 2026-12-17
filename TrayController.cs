@@ -53,16 +53,23 @@ internal sealed partial class TrayController : ApplicationContext
         menu.Opening += (_, _) => RefreshMonitors();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
         menu.Items.Add("Réglages du tapis…", null, (_, _) => OpenPadPreferences());
+        menu.Items.Add(CreateSpeedUnitsItem());
+        menu.Items.Add("Objectif de séance…", null, (_, _) => OpenGoalPicker());
         menu.Items.Add("Ouvrir le dossier des séances", null, (_, _) => OpenSessions());
         menu.Items.Add("Enregistrer une séance interrompue…", null, async (_, _) => await SaveInterruptedAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Rechercher les mises à jour…", null, (_, _) => ShowUpdates(checkNow: true));
+        var disconnect = menu.Items.Add("Déconnecter le tapis", null, async (_, _) => await DisconnectPadAsync());
+        menu.Opening += (_, _) => disconnect.Enabled = pad is not null && !connectBusy;
         menu.Items.Add("Quitter", null, async (_, _) => await QuitAsync());
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) TogglePanel(); };
         tray.BalloonTipClicked += (_, _) => ShowUpdates();
         dashboard.Primary += async () => await PrimaryAsync();
         dashboard.Finish += async () => await FinishAsync();
-        dashboard.SpeedMenu += OpenSpeedMenu;
+        dashboard.SpeedMenu += _ => OpenSpeedPicker();
+        dashboard.GoalMenu += _ => OpenGoalPicker();
+        dashboard.SpeedSelected += async value => await SetSpeedAsync(value);
+        dashboard.GoalSelected += SetSessionGoal;
         dashboard.ClosePanel += HidePanel;
         dashboard.Expand += Open;
         dashboard.ScanAgain += async () => await ScanPadsAsync();
@@ -74,7 +81,7 @@ internal sealed partial class TrayController : ApplicationContext
         dashboard.CloseUpdates += HideUpdates;
         dashboard.Escape += async () =>
         {
-            if (speedMenu.Visible) speedMenu.Close();
+            if (dashboard.SelectionOpen) dashboard.CloseSelection();
             else if (dashboard.SettingsOpen) dashboard.ClosePadSettings();
             else if (updatesVisible) HideUpdates();
             else if (picker is not null) ClosePicker();
@@ -103,7 +110,7 @@ internal sealed partial class TrayController : ApplicationContext
     private bool TargetPermitted => pad?.Limits is { } limits && (preferences.Ceiling is null || preferences.Ceiling >= limits.Min);
     private bool CanStart => pad?.CanMove == true && HasFreshSpeed && speed == 0 && !stopBusy &&
         stopRequestedAt is null && stopSentAt is null && commandStartAt is null && !startBusy && !finishing && !speedBusy &&
-        TargetPermitted;
+        TargetPermitted && !GoalDataUnavailable;
     private bool IsStarting => countdownTo is not null || commandStartAt is not null || startBusy;
 
     private void Pump()
@@ -113,6 +120,7 @@ internal sealed partial class TrayController : ApplicationContext
         if (pad is { } current)
         {
             while (current.TryRead(out var reading)) Accept(reading, now);
+            ConfirmStop();
             if (!pollBusy && (lastPoll is null || now - lastPoll >= TimeSpan.FromMilliseconds(850)))
                 _ = PollAsync(current, now);
         }
@@ -136,6 +144,7 @@ internal sealed partial class TrayController : ApplicationContext
             finishAfterStop = false;
             Notice("Arrêt non confirmé : utilise la télécommande.");
         }
+        CheckSessionGoal();
         if (now >= noticeUntil) notice = null;
         TickUpdates(now);
         Draw(now);
@@ -160,7 +169,12 @@ internal sealed partial class TrayController : ApplicationContext
                 }
             }
         }
+        stepsReported |= data.Steps.HasValue;
+        metresReported |= data.Metres.HasValue;
+        energyReported |= data.Kcal.HasValue;
         session.Observe(data, reading.ReceivedAt);
+        if (session.StartedAt is not null && sessionDevice is null && pad is { } source)
+            sessionDevice = (source.Name, source.Family);
         if (data.Speed is not int reported) return;
 
         if (speed > 0 && reported == 0 && pad?.Limits is { } limits)
@@ -177,7 +191,11 @@ internal sealed partial class TrayController : ApplicationContext
                 movement?.Cancel();
             }
         }
-        if (reported == 0 && stopSentAt is { } commanded && speedAt >= commanded)
+    }
+
+    private void ConfirmStop()
+    {
+        if (HasFreshSpeed && speed == 0 && stopSentAt is { } commanded && speedAt >= commanded)
         {
             stopRequestedAt = null;
             stopSentAt = null;
@@ -254,7 +272,12 @@ internal sealed partial class TrayController : ApplicationContext
 
     private async Task StopAsync(bool finish)
     {
-        if (pad is not { CanStop: true } current || stopBusy)
+        if (stopBusy || stopRequestedAt is not null)
+        {
+            finishAfterStop |= finish;
+            return;
+        }
+        if (pad is not { CanStop: true } current)
         {
             if (pad?.CanStop == false) Notice("Arrête le tapis avec sa télécommande.");
             return;
@@ -314,20 +337,22 @@ internal sealed partial class TrayController : ApplicationContext
     private async Task FinishAsync()
     {
         if (session.StartedAt is null || finishing) return;
-        if (HasFreshSpeed && speed == 0 && !IsStarting && !speedBusy && !stopBusy &&
+        if (pad is null && stoppedAtDisconnect ||
+            HasFreshSpeed && speed == 0 && !IsStarting && !speedBusy && !stopBusy &&
             stopRequestedAt is null && stopSentAt is null) await SaveAsync();
         else await StopAsync(finish: true);
     }
 
     private async Task SaveAsync()
     {
-        if (pad is not { } current || session.StartedAt is null || finishing) return;
+        if (sessionDevice is not { } source || session.StartedAt is null || finishing) return;
         finishing = true;
         finishAfterStop = false;
         try
         {
-            await session.SaveAsync(SessionDirectory, current.Name, current.Family, preferences.Weight);
+            await session.SaveAsync(SessionDirectory, source.Name, source.Family, preferences.Weight);
             session = new WalkSession();
+            sessionDevice = null;
             Notice("Séance enregistrée sur ce PC.");
         }
         catch (Exception e) { ShowMessage(e.Message, "Séance à enregistrer", MessageBoxIcon.Warning); }
@@ -364,6 +389,7 @@ internal sealed partial class TrayController : ApplicationContext
 
     private void SetPicker(PadPicker? next)
     {
+        if (next is not null) dashboard.CloseSelection();
         if (next is not null) dashboard.ClosePadSettings();
         if (next is not null && updatesVisible) HideUpdates();
         picker = next;
@@ -436,6 +462,10 @@ internal sealed partial class TrayController : ApplicationContext
             }
             speed = null;
             speedAt = null;
+            stepsReported = false;
+            metresReported = false;
+            energyReported = false;
+            stoppedAtDisconnect = false;
             stopRequestedAt = stopSentAt = lastPoll = null;
             finishAfterStop = false;
             Draw(DateTimeOffset.UtcNow);
@@ -484,6 +514,8 @@ internal sealed partial class TrayController : ApplicationContext
             : !HasFreshSpeed ? speed > 0 ? "État inconnu : télécommande" : "En attente de télémétrie"
             : !pad.CanMove && !pad.CanStop ? "Mesures seules"
             : pad.Limits is not null && !TargetPermitted ? "Plafond inférieur au minimum"
+            : GoalDataUnavailable ? "Mesure indisponible pour l’objectif"
+            : GoalReached && speed > 0 && (!pad.CanStop || goalHandledFor == session.Id) ? "Objectif atteint · arrêt manuel"
             : speed > 0 ? "En marche"
             : session.StartedAt is not null ? "En pause"
             : "Prêt à démarrer");
@@ -500,7 +532,8 @@ internal sealed partial class TrayController : ApplicationContext
             target, session.Steps, session.ActiveTime, session.Metres,
             session.EstimatedKcal(preferences.Weight), session.Kcal is not null,
             CanSetSpeed,
-            enabled, action, session.StartedAt is not null && !finishing && !IsStarting && !stopBusy, preferences.Pinned is not null));
+            enabled, action, session.StartedAt is not null && !finishing && !IsStarting && !stopBusy,
+            preferences.Pinned is not null, preferences.Unit, preferences.Goal?.Label ?? "Objectif"));
 
         bool canConnect() => !demo && (pad is null || !HasFreshSpeed && speed is not > 0 && !IsStarting);
     }
@@ -536,6 +569,7 @@ internal sealed partial class TrayController : ApplicationContext
 
     private void HidePanel()
     {
+        dashboard.CloseSelection();
         dashboard.ClosePadSettings();
         HideUpdates();
         ClosePicker();
@@ -615,29 +649,37 @@ internal sealed partial class TrayController : ApplicationContext
         if (connectBusy) return;
         ClosePicker();
         HideUpdates();
+        dashboard.CloseSelection();
         Open();
+        var unit = preferences.Unit;
         string range = pad?.Limits is { } reported
-            ? $"Plage du profil : {reported.Min / 100m:0.##} à {reported.Max / 100m:0.##} km/h." : "Plage du tapis : inconnue.";
+            ? $"Plage du profil : {SpeedUnits.Format(reported.Min, unit)} à {SpeedUnits.Format(reported.Max, unit)} {SpeedUnits.Label(unit)}."
+            : "Plage du tapis : inconnue.";
         dashboard.BeginPadSettings(preferences.Weight?.ToString("0.##", CultureInfo.CurrentCulture) ?? "",
-            preferences.Ceiling is { } ceiling ? (ceiling / 100m).ToString("0.##", CultureInfo.CurrentCulture) : "", range);
+            preferences.Ceiling is { } ceiling ? SpeedUnits.Format(ceiling, unit) : "", range, unit);
     }
 
     private void SavePadPreferences()
     {
         if (!dashboard.SettingsOpen) return;
+        var unit = dashboard.SettingsUnit;
         if (!TrySetting(dashboard.WeightInput, 350, out decimal weight) ||
-            !TrySetting(dashboard.SpeedInput, 30, out decimal limit) || limit * 100 != decimal.Truncate(limit * 100))
+            !TrySetting(dashboard.SpeedInput, SpeedUnits.DisplayValue(3000, unit), out decimal limit) ||
+            limit * 100 != decimal.Truncate(limit * 100))
         {
-            dashboard.ShowSettingsError("Saisis un poids entre 0 et 350 kg et un plafond entre 0 et 30 km/h.");
+            dashboard.ShowSettingsError($"Poids de 0 à 350 kg, plafond de 0 à {SpeedUnits.Format(3000, unit)} {SpeedUnits.Label(unit)}.");
             return;
         }
-        if (pad?.Limits is { } currentLimits && limit > 0 && limit * 100 < currentLimits.Min)
+        // A rounded mph label must not move an existing cap when the user saves another field.
+        int ceiling = preferences.Ceiling is { } previous && limit == SpeedUnits.DisplayValue(previous, unit)
+            ? previous : Math.Min(3000, (int)decimal.Floor(SpeedUnits.ToCentiKmh(limit, unit)));
+        if (pad?.Limits is { } currentLimits && ceiling > 0 && ceiling < currentLimits.Min)
         {
-            dashboard.ShowSettingsError($"Le plafond doit être d’au moins {currentLimits.Min / 100m:0.##} km/h pour ce tapis.");
+            dashboard.ShowSettingsError($"Le plafond doit être d’au moins {SpeedUnits.Format(currentLimits.Min, unit)} {SpeedUnits.Label(unit)} pour ce tapis.");
             return;
         }
         var changed = preferences with { Weight = weight > 0 ? weight : null,
-            Ceiling = limit > 0 ? (int)(limit * 100) : null };
+            Ceiling = ceiling > 0 ? ceiling : null };
         try { changed.Save(root); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -707,8 +749,6 @@ internal sealed partial class TrayController : ApplicationContext
         tray.Dispose();
         timer.Dispose();
         pinMenu.Dispose();
-        speedEntryMenu?.Dispose();
-        speedMenu.Dispose();
         menu.Dispose();
         dashboard.Dispose();
         ExitThread();
@@ -782,7 +822,7 @@ internal sealed partial class TrayController : ApplicationContext
         var classic = new DemoPad(PadFamily.Classic);
         pad = classic;
         Click("speed");
-        ChoosePreset(200);
+        Click("wheelPreset1");
         if (speed != 0 || target != 200 || classic.SpeedWriteCount != 0)
             throw new InvalidOperationException("Choisir une vitesse à l’arrêt doit seulement changer la consigne.");
         Click("primary");
@@ -794,54 +834,55 @@ internal sealed partial class TrayController : ApplicationContext
         await simulated.SetSpeedAsync(150, CancellationToken.None);
         await WaitFor(() => speed == 150 && session.Steps > 0, "separate live speed");
         Click("speed");
-        if (!speedMenu.Visible)
+        if (!dashboard.SelectionOpen || dashboard.Controls["selectionWheel"] is not ValueWheel { Visible: true } wheel)
             throw new InvalidOperationException("Le menu de vitesse doit être accessible depuis Vitesse réelle.");
-        if (speedMenu.Items.OfType<ToolStripTextBox>().Any() || speedMenu.Items.Cast<ToolStripItem>().Any(item => item.Text == "Appliquer"))
-            throw new InvalidOperationException("Le menu principal doit proposer des vitesses directes sans bouton Appliquer.");
-        using (var preview = new Bitmap(speedMenu.Width, speedMenu.Height))
-        {
-            speedMenu.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
-            preview.Save(Path.Combine(root, "speed-menu.png"));
-        }
+        Snapshot("speed-wheel.png");
         int writes = simulated.SpeedWriteCount;
-        ChoosePreset(250);
+        Click("wheelPreset2");
         await WaitFor(() => speed == 250 && target == 250 && !speedBusy, "preset changes speed directly");
-        if (speedMenu.Visible || simulated.SpeedWriteCount != writes + 1)
+        if (dashboard.SelectionOpen || simulated.SpeedWriteCount != writes + 1)
             throw new InvalidOperationException("Un seul clic doit fermer le menu et écrire la consigne une seule fois.");
 
         Click("speed");
-        SelfTest.PostTestKey(speedMenu.Handle, Keys.Escape);
-        await WaitFor(() => !speedMenu.Visible, "escape closes the preset menu");
-        if (speed != 250 || simulated.SpeedWriteCount != writes + 1)
+        SelfTest.PostTestKey(wheel.Handle, Keys.Down);
+        SelfTest.PostTestKey(wheel.Handle, Keys.Down);
+        await WaitFor(() => speed == 270 && target == 270 && !speedBusy, "speed wheel settles at new value");
+        SelfTest.PostTestKey(wheel.Handle, Keys.Escape);
+        await WaitFor(() => !dashboard.SelectionOpen, "escape closes the speed picker");
+        if (simulated.SpeedWriteCount != writes + 2)
             throw new InvalidOperationException("Fermer le menu ne doit ni modifier la vitesse ni arrêter la bande.");
 
-        var (custom, input) = OpenCustomSpeed();
-        await WaitFor(() => input.TextBox.Focused, "custom input receives keyboard focus");
-        using (var preview = new Bitmap(custom.DropDown.Width, custom.DropDown.Height))
-        {
-            custom.DropDown.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
-            preview.Save(Path.Combine(root, "speed-entry.png"));
-        }
+        var input = OpenCustomSpeed();
+        await WaitFor(() => input.Focused, "custom input receives keyboard focus");
         input.Text = "2,6";
-        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Escape);
-        await WaitFor(() => !speedMenu.Visible && !custom.DropDown.Visible, "escape cancels exact speed entry");
-        if (speed != 250 || target != 250 || simulated.SpeedWriteCount != writes + 1)
+        SelfTest.PostTestKey(input.Handle, Keys.Escape);
+        await WaitFor(() => !dashboard.SelectionOpen, "escape cancels exact speed entry");
+        if (speed != 270 || target != 270 || simulated.SpeedWriteCount != writes + 2)
             throw new InvalidOperationException("Échap dans la saisie ne doit rien appliquer ni arrêter la bande.");
 
-        (custom, input) = OpenCustomSpeed();
-        await WaitFor(() => input.TextBox.Focused, "custom input receives focus again");
+        input = OpenCustomSpeed();
+        await WaitFor(() => input.Focused, "custom input receives focus again");
         input.Text = "2,35";
-        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Enter);
-        await WaitFor(() => custom.DropDownItems.OfType<ToolStripLabel>().Any(label => label.Text?.Contains("pas de") == true),
-            "unsupported increment displays validation");
-        if (!custom.DropDown.Visible || target != 250 || simulated.SpeedWriteCount != writes + 1)
+        SelfTest.PostTestKey(input.Handle, Keys.Enter);
+        await WaitFor(() => input.AccessibleDescription?.Contains("pas de") == true, "unsupported increment displays validation");
+        if (!input.Visible || target != 270 || simulated.SpeedWriteCount != writes + 2)
             throw new InvalidOperationException("Une vitesse incompatible doit laisser la saisie ouverte.");
 
         input.Text = "2,3";
-        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Enter);
+        SelfTest.PostTestKey(input.Handle, Keys.Enter);
         await WaitFor(() => speed == 230 && target == 230 && !speedBusy, "custom value changes speed directly");
-        if (speedMenu.Visible || simulated.SpeedWriteCount != writes + 2)
+        if (dashboard.SelectionOpen || simulated.SpeedWriteCount != writes + 3)
             throw new InvalidOperationException("Entrée doit fermer le menu et écrire la vitesse précise une seule fois.");
+        var units = menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Unité de vitesse");
+        units.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Text == "mph").PerformClick();
+        if (Preferences.Load(root).Unit != SpeedUnit.MilesPerHour || speed != 230 ||
+            simulated.SpeedWriteCount != writes + 3 || !dashboard.AccessibleDescription!.Contains("1,43 mph"))
+            throw new InvalidOperationException("Changer l’unité doit convertir l’affichage sans écrire de vitesse.");
+
+        var disconnect = menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Déconnecter le tapis");
+        disconnect.PerformClick();
+        if (pad != simulated || simulated.StopWriteCount != 0)
+            throw new InvalidOperationException("La déconnexion ne doit pas arrêter ni libérer un tapis en marche.");
         Click("primary");
         await WaitFor(() => speed == 0 && stopRequestedAt is null, "confirmed pause");
         var savedSteps = session.Steps;
@@ -876,10 +917,43 @@ internal sealed partial class TrayController : ApplicationContext
         Click("primary");
         await WaitFor(() => speed > 0 && session.Steps > savedSteps, "resume preserves counters");
         if (session.Id != id) throw new InvalidOperationException("La reprise a créé une autre séance.");
-        Click("end");
-        await WaitFor(() => speed == 0 && session.Id != id, "confirmed stop and save");
+        Click("goal");
+        Click("wheelTabActiveMinutes");
+        if (!wheel.Focused || wheel.Value != 30)
+            throw new InvalidOperationException("Changer d’onglet doit donner le focus à la molette.");
+        SelfTest.PostTestWheel(wheel, -120);
+        await WaitFor(() => wheel.Value == 40, "mouse wheel advances ten minutes");
+        SelfTest.PostTestWheel(wheel, 120);
+        await WaitFor(() => wheel.Value == 30, "mouse wheel goes back ten minutes");
+        Snapshot("goal-wheel.png");
+        if (preferences.Goal is not null)
+            throw new InvalidOperationException("Changer d’objectif ne doit pas l’activer.");
+        Click("wheelTabKilocalories");
+        Click("wheelTabDistanceMetres");
+        Click("wheelTabSteps");
+        Click("wheelCustom");
+        if (dashboard.Controls["wheelSelectionInput"] is not TextBox { Visible: true } goalInput)
+            throw new InvalidOperationException("La saisie de l’objectif doit rester dans le panneau.");
+        goalInput.Text = ((session.Steps ?? 0) + 1).ToString(CultureInfo.InvariantCulture);
+        Click("wheelEntryAccept");
+        if (preferences.Goal is not null)
+            throw new InvalidOperationException("La saisie d’un objectif doit être confirmée.");
+        simulated.HoldStopConfirmation = true;
+        int stops = simulated.StopWriteCount;
+        Click("wheelConfirm");
+        await WaitFor(() => simulated.StopWriteCount == stops + 1, "goal sends one stop");
+        await Task.Delay(1300);
+        if (speed == 0 || session.Id != id || simulated.StopWriteCount != stops + 1 ||
+            Directory.Exists(SessionDirectory) && Directory.GetFiles(SessionDirectory, "*.json").Length != 0)
+            throw new InvalidOperationException("L’objectif doit attendre la mesure d’arrêt sans répéter la commande.");
+        simulated.ReportStopped();
+        await WaitFor(() => speed == 0 && session.Id != id, "goal confirms stop and saves");
         if (Directory.GetFiles(SessionDirectory, "*.json").Length != 1)
             throw new InvalidOperationException("Une seule séance doit être enregistrée.");
+        disconnect.PerformClick();
+        await WaitFor(() => pad is null && simulated.Disconnected, "tray disconnect releases Bluetooth");
+        if (simulated.StopWriteCount != stops + 1)
+            throw new InvalidOperationException("Déconnecter ne doit pas envoyer d’ordre d’arrêt.");
         await QuitAsync();
         return;
 
@@ -890,21 +964,20 @@ internal sealed partial class TrayController : ApplicationContext
             button.PerformClick();
         }
 
-        void ChoosePreset(int value)
+        void Snapshot(string fileName)
         {
-            var item = speedMenu.Items.OfType<ToolStripMenuItem>().Single(i => Equals(i.Tag, value));
-            item.PerformClick();
+            using var preview = new Bitmap(dashboard.Width, dashboard.Height);
+            dashboard.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+            preview.Save(Path.Combine(root, fileName));
         }
 
-        (ToolStripMenuItem Menu, ToolStripTextBox Field) OpenCustomSpeed()
+        TextBox OpenCustomSpeed()
         {
             Click("speed");
-            if (speedMenu.Items["customSpeed"] is not ToolStripMenuItem custom)
-                throw new InvalidOperationException("Commande Autre vitesse absente.");
-            custom.ShowDropDown();
-            if (custom.DropDownItems["speedInput"] is not ToolStripTextBox input || !custom.DropDown.Visible)
+            Click("wheelCustom");
+            if (dashboard.Controls["wheelSelectionInput"] is not TextBox { Visible: true } input)
                 throw new InvalidOperationException("Autre vitesse doit ouvrir le champ de saisie.");
-            return (custom, input);
+            return input;
         }
 
         static async Task WaitFor(Func<bool> condition, string operation)
@@ -919,7 +992,8 @@ internal sealed partial class TrayController : ApplicationContext
     }
 
     private sealed record Preferences(PanelMode? Pinned, decimal? Weight, int? Ceiling,
-        string? Monitor = null, PanelOffset? Offset = null)
+        string? Monitor = null, PanelOffset? Offset = null,
+        SpeedUnit Unit = SpeedUnit.KilometresPerHour, SessionGoal? Goal = null)
     {
         public static Preferences Load(string root)
         {
@@ -930,7 +1004,9 @@ internal sealed partial class TrayController : ApplicationContext
                     return new(p.Pinned is PanelMode.Strip or PanelMode.Widget ? p.Pinned : null,
                         p.Weight is > 0 and <= 350 ? p.Weight : null, p.Ceiling is > 0 and <= 3000 ? p.Ceiling : null,
                         p.Monitor,
-                        p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null);
+                        p.Monitor is not null && p.Offset is { X: >= 0 and <= 100000, Y: >= 0 and <= 100000 } ? p.Offset : null,
+                        Enum.IsDefined(p.Unit) ? p.Unit : SpeedUnit.KilometresPerHour,
+                        p.Goal is { IsValid: true } ? p.Goal : null);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             return new(null, null, null);
