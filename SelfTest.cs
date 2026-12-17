@@ -239,4 +239,14 @@ internal static class SelfTest
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(nint window, int index);
+
+    internal static void PostTestKey(nint window, Keys key)
+    {
+        Is(PostMessage(window, 0x0100, (nuint)key, 1), "post a WM_KEYDOWN to the simulated application's window");
+        Is(PostMessage(window, 0x0101, (nuint)key, unchecked((nint)0xC0000001)), "post the matching WM_KEYUP");
+    }
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(nint window, uint message, nuint wParam, nint lParam);
 }

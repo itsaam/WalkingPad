@@ -13,6 +13,7 @@ internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
     public SpeedRange? Limits => SpeedRange.Classic;
     public bool CanMove => true;
     public bool CanStop => true;
+    internal int SpeedWriteCount { get; private set; }
     public bool TryRead(out PadReading reading) => readings.TryDequeue(out reading);
 
     public Task PollAsync()
@@ -37,6 +38,7 @@ internal sealed class DemoPad(PadFamily family = PadFamily.Classic) : IPad
     public Task SetSpeedAsync(int speed, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        SpeedWriteCount++;
         this.speed = speed;
         return PollAsync();
     }

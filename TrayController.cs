@@ -74,7 +74,8 @@ internal sealed partial class TrayController : ApplicationContext
         dashboard.CloseUpdates += HideUpdates;
         dashboard.Escape += async () =>
         {
-            if (dashboard.SettingsOpen) dashboard.ClosePadSettings();
+            if (speedMenu.Visible) speedMenu.Close();
+            else if (dashboard.SettingsOpen) dashboard.ClosePadSettings();
             else if (updatesVisible) HideUpdates();
             else if (picker is not null) ClosePicker();
             else if (IsStarting || speed > 0)
@@ -706,6 +707,7 @@ internal sealed partial class TrayController : ApplicationContext
         tray.Dispose();
         timer.Dispose();
         pinMenu.Dispose();
+        speedEntryMenu?.Dispose();
         speedMenu.Dispose();
         menu.Dispose();
         dashboard.Dispose();
@@ -729,6 +731,11 @@ internal sealed partial class TrayController : ApplicationContext
         Click("saveSettings");
         if (dashboard.SettingsOpen || Preferences.Load(root) is not { Weight: 100, Ceiling: 350 })
             throw new InvalidOperationException("Les réglages intégrés n’ont pas été enregistrés.");
+        OpenPadPreferences();
+        speedField.Text = "0";
+        Click("saveSettings");
+        if (dashboard.SettingsOpen || Preferences.Load(root).Ceiling is not null)
+            throw new InvalidOperationException("Le plafond personnel doit pouvoir être désactivé.");
         menu.Show(dashboard, new Point(5, 6));
         if (menu.Items.Count == 0 || !menu.Visible || !SystemInformation.HighContrast &&
             (menu.Region is null || menu.Region.IsVisible(0, 0) || !menu.Region.IsVisible(14, 14)))
@@ -772,10 +779,11 @@ internal sealed partial class TrayController : ApplicationContext
         if (speed != 0 || session.StartedAt is not null)
             throw new InvalidOperationException("Annuler a démarré la séance.");
 
-        pad = new DemoPad(PadFamily.Classic);
+        var classic = new DemoPad(PadFamily.Classic);
+        pad = classic;
         Click("speed");
         ChoosePreset(200);
-        if (speed != 0 || target != 200)
+        if (speed != 0 || target != 200 || classic.SpeedWriteCount != 0)
             throw new InvalidOperationException("Choisir une vitesse à l’arrêt doit seulement changer la consigne.");
         Click("primary");
         if (countdownTo is not null)
@@ -788,19 +796,52 @@ internal sealed partial class TrayController : ApplicationContext
         Click("speed");
         if (!speedMenu.Visible)
             throw new InvalidOperationException("Le menu de vitesse doit être accessible depuis Vitesse réelle.");
+        if (speedMenu.Items.OfType<ToolStripTextBox>().Any() || speedMenu.Items.Cast<ToolStripItem>().Any(item => item.Text == "Appliquer"))
+            throw new InvalidOperationException("Le menu principal doit proposer des vitesses directes sans bouton Appliquer.");
         using (var preview = new Bitmap(speedMenu.Width, speedMenu.Height))
         {
             speedMenu.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
             preview.Save(Path.Combine(root, "speed-menu.png"));
         }
+        int writes = simulated.SpeedWriteCount;
         ChoosePreset(250);
         await WaitFor(() => speed == 250 && target == 250 && !speedBusy, "preset changes speed directly");
+        if (speedMenu.Visible || simulated.SpeedWriteCount != writes + 1)
+            throw new InvalidOperationException("Un seul clic doit fermer le menu et écrire la consigne une seule fois.");
+
         Click("speed");
-        if (speedMenu.Items["speedInput"] is not ToolStripTextBox input)
-            throw new InvalidOperationException("Champ de vitesse personnalisée absent.");
+        SelfTest.PostTestKey(speedMenu.Handle, Keys.Escape);
+        await WaitFor(() => !speedMenu.Visible, "escape closes the preset menu");
+        if (speed != 250 || simulated.SpeedWriteCount != writes + 1)
+            throw new InvalidOperationException("Fermer le menu ne doit ni modifier la vitesse ni arrêter la bande.");
+
+        var (custom, input) = OpenCustomSpeed();
+        await WaitFor(() => input.TextBox.Focused, "custom input receives keyboard focus");
+        using (var preview = new Bitmap(custom.DropDown.Width, custom.DropDown.Height))
+        {
+            custom.DropDown.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+            preview.Save(Path.Combine(root, "speed-entry.png"));
+        }
+        input.Text = "2,6";
+        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Escape);
+        await WaitFor(() => !speedMenu.Visible && !custom.DropDown.Visible, "escape cancels exact speed entry");
+        if (speed != 250 || target != 250 || simulated.SpeedWriteCount != writes + 1)
+            throw new InvalidOperationException("Échap dans la saisie ne doit rien appliquer ni arrêter la bande.");
+
+        (custom, input) = OpenCustomSpeed();
+        await WaitFor(() => input.TextBox.Focused, "custom input receives focus again");
+        input.Text = "2,35";
+        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Enter);
+        await WaitFor(() => custom.DropDownItems.OfType<ToolStripLabel>().Any(label => label.Text?.Contains("pas de") == true),
+            "unsupported increment displays validation");
+        if (!custom.DropDown.Visible || target != 250 || simulated.SpeedWriteCount != writes + 1)
+            throw new InvalidOperationException("Une vitesse incompatible doit laisser la saisie ouverte.");
+
         input.Text = "2,3";
-        speedMenu.Items["applySpeed"]!.PerformClick();
+        SelfTest.PostTestKey(input.TextBox.Handle, Keys.Enter);
         await WaitFor(() => speed == 230 && target == 230 && !speedBusy, "custom value changes speed directly");
+        if (speedMenu.Visible || simulated.SpeedWriteCount != writes + 2)
+            throw new InvalidOperationException("Entrée doit fermer le menu et écrire la vitesse précise une seule fois.");
         Click("primary");
         await WaitFor(() => speed == 0 && stopRequestedAt is null, "confirmed pause");
         var savedSteps = session.Steps;
@@ -853,6 +894,17 @@ internal sealed partial class TrayController : ApplicationContext
         {
             var item = speedMenu.Items.OfType<ToolStripMenuItem>().Single(i => Equals(i.Tag, value));
             item.PerformClick();
+        }
+
+        (ToolStripMenuItem Menu, ToolStripTextBox Field) OpenCustomSpeed()
+        {
+            Click("speed");
+            if (speedMenu.Items["customSpeed"] is not ToolStripMenuItem custom)
+                throw new InvalidOperationException("Commande Autre vitesse absente.");
+            custom.ShowDropDown();
+            if (custom.DropDownItems["speedInput"] is not ToolStripTextBox input || !custom.DropDown.Visible)
+                throw new InvalidOperationException("Autre vitesse doit ouvrir le champ de saisie.");
+            return (custom, input);
         }
 
         static async Task WaitFor(Func<bool> condition, string operation)
