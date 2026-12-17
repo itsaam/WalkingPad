@@ -1,0 +1,370 @@
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace WalkingPad;
+
+internal enum PanelMode { Full, Strip, Widget }
+
+internal sealed record DisplayState(
+    string Name, string Status, int? Speed, int Target, int? Steps, TimeSpan Time, int? Metres, int? Kcal,
+    bool NativeEnergy, bool Adjust, bool PrimaryEnabled, string Action, bool EndEnabled, bool Pinned);
+
+internal sealed class Dashboard : Form
+{
+    private static readonly Color Surface = Color.FromArgb(19, 19, 19);
+    private static readonly Color Outline = Color.FromArgb(52, 52, 52);
+    private static readonly Color Muted = Color.FromArgb(173, 173, 173);
+    private static readonly Color Ink = Color.FromArgb(243, 243, 243);
+    private static readonly Color Pale = Color.FromArgb(238, 238, 238);
+    private static readonly Color Dark = Color.FromArgb(24, 24, 24);
+    private static readonly CultureInfo French = CultureInfo.GetCultureInfo("fr-FR");
+    private readonly Dictionary<string, ActionButton> buttons = new();
+    private readonly ToolTip toolTip = new();
+    private DisplayState? state;
+    private PanelMode mode;
+    private Point? dragStart;
+    private Point originalLocation;
+    private bool dragged;
+
+    public Dashboard()
+    {
+        Text = "WalkingPad";
+        Icon = Art.TrayIcon;
+        AccessibleName = "Commandes WalkingPad";
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false;
+        BackColor = Surface;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        SetMode(PanelMode.Full, reposition: false);
+        DpiChanged += (_, _) => SetMode(mode, reposition: false);
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Escape?.Invoke(); }
+        };
+        MouseDown += (_, e) =>
+        {
+            if (mode == PanelMode.Full || e.Button != MouseButtons.Left) return;
+            dragStart = Cursor.Position;
+            originalLocation = Location;
+            dragged = false;
+            Capture = true;
+        };
+        MouseMove += (_, _) =>
+        {
+            if (dragStart is not { } start) return;
+            Point cursor = Cursor.Position;
+            int dx = cursor.X - start.X, dy = cursor.Y - start.Y;
+            if (Math.Abs(dx) + Math.Abs(dy) > 5) dragged = true;
+            if (dragged) Location = new(originalLocation.X + dx, originalLocation.Y + dy);
+        };
+        MouseUp += (_, _) =>
+        {
+            if (dragStart is null) return;
+            dragStart = null;
+            Capture = false;
+            if (!dragged) Expand?.Invoke();
+        };
+    }
+
+    public event Action? Primary, Finish, ClosePanel, Expand, Escape;
+    public event Action<int>? AdjustSpeed;
+    public event Action<Control>? PinMenu;
+    public PanelMode Mode => mode;
+
+    public void SetMode(PanelMode value, bool reposition)
+    {
+        mode = value;
+        TopMost = mode != PanelMode.Full;
+        (int w, int h) = mode switch { PanelMode.Strip => (248, 36), PanelMode.Widget => (172, 64), _ => (284, 277) };
+        ClientSize = new(Px(w), Px(h));
+        if (reposition)
+        {
+            Screen screen = Screen.FromPoint(Cursor.Position);
+            Rectangle work = screen.WorkingArea;
+            int margin = Px(12);
+            int y = work.Top > screen.Bounds.Top ? work.Top + margin : work.Bottom - Height - margin;
+            Location = new(work.Right - Width - margin, y);
+        }
+        using var rounded = Rounded(new RectangleF(0, 0, ClientSize.Width, ClientSize.Height), Px(mode == PanelMode.Full ? 12 : 9));
+        var old = Region;
+        Region = new Region(rounded);
+        old?.Dispose();
+        LayoutButtons();
+        Invalidate();
+    }
+
+    public void UpdateState(DisplayState next)
+    {
+        if (state == next) return;
+        state = next;
+        AccessibleDescription = $"{next.Status}. {FormatSteps(next.Steps)} pas. Vitesse réelle {FormatSpeed(next.Speed)} km/h. " +
+            $"Distance {FormatDistance(next.Metres)}. Temps actif {next.Time:c}.";
+        LayoutButtons();
+        Invalidate();
+    }
+
+    private void LayoutButtons()
+    {
+        if (mode != PanelMode.Full)
+        {
+            foreach (var b in buttons.Values) b.Visible = false;
+            int x = mode == PanelMode.Strip ? 221 : 145;
+            ActionAt("expand", "Ouvrir les commandes", "ChevronUp", x, 4, 24, 27, () => Expand?.Invoke());
+            return;
+        }
+
+        if (buttons.TryGetValue("expand", out var expand)) expand.Visible = false;
+        var pin = ActionAt("pin", state?.Pinned == true ? "Affichage épinglé" : "Options d’épinglage",
+            "Pin", 215, 10, 28, 28, () => PinMenu?.Invoke(buttons["pin"]));
+        pin.Selected = state?.Pinned == true;
+        ActionAt("close", "Fermer le panneau", "X", 246, 10, 28, 28, () => ClosePanel?.Invoke());
+        var minus = ActionAt("minus", "Réduire la vitesse", "Minus", 215, 202, 28, 28, () => AdjustSpeed?.Invoke(-1));
+        var plus = ActionAt("plus", "Augmenter la vitesse", "Plus", 246, 202, 28, 28, () => AdjustSpeed?.Invoke(1));
+        minus.Bordered = plus.Bordered = true;
+        minus.Enabled = plus.Enabled = state?.Adjust == true;
+        string title = state?.Action ?? "Connecter";
+        string? icon = title == "Pause" ? "PauseHeroiconsFine" : title is "Reprendre" or "Démarrer" ? "Play" : null;
+        var primary = ActionAt("primary", title, icon, 14, 232, 153, 33, () => Primary?.Invoke());
+        primary.Caption = title;
+        primary.Primary = true;
+        primary.Enabled = state?.PrimaryEnabled ?? true;
+        var end = ActionAt("end", "Terminer", null, 176, 232, 94, 33, () => Finish?.Invoke());
+        end.Caption = "Terminer";
+        end.Enabled = state?.EndEnabled == true;
+    }
+
+    private ActionButton ActionAt(string key, string name, string? icon, int x, int y, int w, int h, Action onClick)
+    {
+        if (!buttons.TryGetValue(key, out var button))
+        {
+            button = new ActionButton();
+            button.Click += (_, _) => onClick();
+            buttons.Add(key, button);
+            Controls.Add(button);
+        }
+        button.Name = key;
+        button.Bounds = new Rectangle(Px(x), Px(y), Px(w), Px(h));
+        button.AccessibleName = name;
+        button.Glyph = icon;
+        button.ScaleFactor = DeviceDpi / 96f;
+        button.Visible = true;
+        if (toolTip.GetToolTip(button) != name) toolTip.SetToolTip(button, name);
+        button.Invalidate();
+        return button;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.ScaleTransform(DeviceDpi / 96f, DeviceDpi / 96f);
+        SizeF size = new(ClientSize.Width * 96f / DeviceDpi, ClientSize.Height * 96f / DeviceDpi);
+        using var rounded = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), mode == PanelMode.Full ? 12 : 9);
+        using var stroke = new Pen(Outline);
+        g.DrawPath(stroke, rounded);
+        if (state is not { } model) return;
+        if (mode == PanelMode.Full) PaintFull(g, model);
+        else PaintCompact(g, model, mode == PanelMode.Widget);
+    }
+
+    private static void PaintFull(Graphics g, DisplayState model)
+    {
+        Draw(g, Shorten(g, model.Name, 190, 14, 2), 14, 12, 14, Ink, 2);
+        Draw(g, Shorten(g, model.Status, 190, 10, 0), 14, 31, 10, Muted);
+        Draw(g, "Pas", 14, 58, 11, Muted);
+        Draw(g, "Vitesse réelle", 144, 58, 11, Muted);
+        Draw(g, FormatSteps(model.Steps), 13, 72, 30, Ink, 2);
+        string speed = FormatSpeed(model.Speed);
+        float speedEnd = Draw(g, speed, 143, 72, 30, Ink, 2);
+        Draw(g, "km/h", speedEnd + 5, 89, 11, Muted);
+        Line(g, 14, 113, 270, 113);
+        var elapsed = (int)model.Time.TotalSeconds;
+        string time = elapsed < 3600 ? $"{elapsed / 60:00}:{elapsed % 60:00}" :
+            $"{elapsed / 3600}:{elapsed / 60 % 60:00}:{elapsed % 60:00}";
+        Stat(g, "Temps actif", time, 14, 125);
+        Stat(g, "Distance", FormatDistance(model.Metres), 144, 125);
+        var pace = model.Speed is int moving and > 0 ? (int)Math.Round(360000d / moving) : 0;
+        Stat(g, "Allure actuelle", pace > 0 ? $"{pace / 60}:{pace % 60:00} /km" : "–", 14, 163);
+        Stat(g, model.NativeEnergy ? "Calories (tapis)" : "Calories estimées",
+            model.Kcal is int kcal ? $"{kcal:N0} kcal" : "–", 144, 163);
+        string targetLabel = model.Action == "Reprendre" ? "Reprise à " : "Vitesse réglée · ";
+        Draw(g, targetLabel + FormatSpeed(model.Target) + " km/h", 14, 210, 11, Muted, 1);
+    }
+
+    private static void PaintCompact(Graphics g, DisplayState model, bool widget)
+    {
+        string speed = FormatSpeed(model.Speed);
+        string steps = FormatSteps(model.Steps);
+        string distance = FormatDistance(model.Metres);
+        if (widget)
+        {
+            float right = Draw(g, steps, 11, 7, 24, Ink, 2);
+            Draw(g, "pas", right + 5, 19, 11, Muted);
+            Draw(g, speed + " km/h", 12, 44, 11, Ink, 1);
+            Line(g, 70, 44, 70, 55);
+            Draw(g, distance, 81, 44, 11, Muted, 1);
+            return;
+        }
+        float end = Draw(g, steps, 11, 10, 12, Ink, 2);
+        end = Draw(g, " pas", end + 1, 12, 10, Muted);
+        Line(g, end + 6, 12, end + 6, 24);
+        end = Draw(g, speed, end + 13, 10, 12, Ink, 2);
+        end = Draw(g, " km/h", end + 1, 12, 10, Muted);
+        Line(g, end + 6, 12, end + 6, 24);
+        Draw(g, distance, end + 13, 10, 12, Ink, 2);
+    }
+
+    private static void Stat(Graphics g, string title, string value, float x, float y)
+    {
+        Draw(g, title, x, y, 10, Muted);
+        Draw(g, value, x, y + 14, 13, Ink, 1);
+    }
+
+    private static void Line(Graphics g, float x1, float y1, float x2, float y2)
+    {
+        using var pen = new Pen(Color.FromArgb(43, 43, 43));
+        g.DrawLine(pen, x1, y1, x2, y2);
+    }
+
+    private static string FormatSteps(int? count) => count?.ToString("N0", French) ?? "–";
+    private static string FormatSpeed(int? speed) => speed is int s ? (s / 100m).ToString(s % 10 == 0 ? "0.0" : "0.00", French) : "–";
+    private static string FormatDistance(int? metres) => metres is int m ? (m / 1000m).ToString("0.00", French) + " km" : "–";
+    private int Px(int units) => (int)Math.Round(units * DeviceDpi / 96f);
+
+    private static float Draw(Graphics g, string value, float x, float y, int pixels, Color ink, int weight = 0)
+    {
+        Font font = Art.Font(pixels, weight);
+        using var brush = new SolidBrush(ink);
+        g.DrawString(value, font, brush, x, y, StringFormat.GenericTypographic);
+        return x + g.MeasureString(value, font, int.MaxValue, StringFormat.GenericTypographic).Width;
+    }
+
+    private static string Shorten(Graphics g, string value, float max, int pixels, int weight)
+    {
+        var font = Art.Font(pixels, weight);
+        string original = value;
+        while (value.Length > 0 && g.MeasureString(value, font, int.MaxValue, StringFormat.GenericTypographic).Width > max)
+            value = value[..(value == original ? ^1 : ^2)] + "…";
+        return value;
+    }
+
+    private static GraphicsPath Rounded(RectangleF r, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = radius * 2;
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) toolTip.Dispose();
+        base.Dispose(disposing);
+    }
+
+    private sealed class ActionButton : Button
+    {
+        private bool hover;
+        internal string Caption = "";
+        internal string? Glyph;
+        internal bool Primary;
+        internal bool Bordered;
+        internal bool Selected;
+        internal float ScaleFactor = 1;
+
+        public ActionButton()
+        {
+            BackColor = Surface;
+            UseVisualStyleBackColor = false;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.Clear(Surface);
+            g.ScaleTransform(ScaleFactor, ScaleFactor);
+            float w = Width / ScaleFactor, h = Height / ScaleFactor;
+            Color fill = Primary ? Enabled ? hover ? Color.White : Pale : Color.FromArgb(52, 52, 52) :
+                hover || Selected ? Color.FromArgb(40, 40, 40) : Surface;
+            using var round = Rounded(new RectangleF(.5f, .5f, w - 1, h - 1), 6);
+            using var brush = new SolidBrush(fill);
+            g.FillPath(brush, round);
+            if (Bordered || Focused)
+            {
+                using var pen = new Pen(Focused ? Muted : Outline);
+                g.DrawPath(pen, round);
+            }
+            float glyphSize = Glyph == "PauseHeroiconsFine" ? 16 : Glyph is null ? 0 : 14;
+            Font font = Art.Font(12, 2);
+            SizeF textSize = g.MeasureString(Caption, font, int.MaxValue, StringFormat.GenericTypographic);
+            float gap = glyphSize > 0 && Caption.Length > 0 ? 6 : 0;
+            float start = (w - glyphSize - gap - textSize.Width) / 2;
+            if (Glyph is { } icon)
+                g.DrawImage(Art.Image(icon), new RectangleF(start, (h - glyphSize) / 2, glyphSize, glyphSize));
+            if (Caption.Length > 0)
+                Draw(g, Caption, start + glyphSize + gap, (h - font.GetHeight(g)) / 2,
+                    12, Enabled ? Primary ? Dark : Ink : Muted, 2);
+        }
+    }
+}
+
+internal static class Art
+{
+    private static readonly Dictionary<string, Bitmap> images = new();
+    private static readonly Dictionary<(int, int), Font> fonts = new();
+    private static readonly List<(PrivateFontCollection Collection, IntPtr Data)> fontMemory = [];
+    private static readonly FontFamily[] families = new[] { "Regular", "Medium", "SemiBold" }
+        .Select(weight =>
+        {
+            using var stream = Resource($"Inter-{weight}.ttf");
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            byte[] data = memory.ToArray();
+            IntPtr buffer = Marshal.AllocHGlobal(data.Length);
+            Marshal.Copy(data, 0, buffer, data.Length);
+            var collection = new PrivateFontCollection();
+            collection.AddMemoryFont(buffer, data.Length);
+            fontMemory.Add((collection, buffer));
+            return collection.Families[0];
+        }).ToArray();
+
+    public static Icon TrayIcon { get; } = new(Resource("walkingpad.ico"));
+
+    public static Bitmap Image(string key)
+    {
+        if (images.TryGetValue(key, out var existing)) return existing;
+        using var stream = Resource(key + ".png");
+        using var original = new Bitmap(stream);
+        return images[key] = new Bitmap(original);
+    }
+
+    public static Font Font(int pixels, int weight)
+    {
+        if (fonts.TryGetValue((pixels, weight), out var font)) return font;
+        return fonts[(pixels, weight)] = new Font(families[weight], pixels, FontStyle.Regular, GraphicsUnit.Pixel);
+    }
+
+    private static Stream Resource(string file) =>
+        Assembly.GetExecutingAssembly().GetManifestResourceStream("WalkingPad.Assets." + file)
+        ?? throw new InvalidOperationException("Ressource inaccessible : " + file);
+}
